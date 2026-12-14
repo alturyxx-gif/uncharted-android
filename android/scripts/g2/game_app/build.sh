@@ -29,11 +29,17 @@ VERSION=$(tr -d '[:space:]' < "$HERE/../../../VERSION")
 V1=${VERSION%%.*} V3=${VERSION##*.} V2=${VERSION#*.}
 V2=${V2%.*}
 LINK_EXTRA=(--version-name "$VERSION${VERSION_SUFFIX:-}" --version-code $((V1 * 10000 + V2 * 100 + V3)) --replace-version)
+rm -rf "$W"; mkdir -p "$W/classes" "$W/lib/arm64-v8a" "$W/assets"
 if [ "$PUBLIC" = 1 ]; then
     MANIFEST=$HERE/AndroidManifest-public.xml
     LINK_EXTRA+=(--rename-manifest-package "$APP_ID")
+    # APP_LABEL: the name under the icon, for a test build installed beside the release (APP_ID).
+    if [ -n "${APP_LABEL:-}" ]; then
+        sed "s|android:label=\"uncharted-android\"|android:label=\"$APP_LABEL\"|" "$MANIFEST" > "$W/AndroidManifest.xml"
+        grep -q "android:label=\"$APP_LABEL\"" "$W/AndroidManifest.xml" || { echo "APP_LABEL: no label in $MANIFEST" >&2; exit 1; }
+        MANIFEST=$W/AndroidManifest.xml
+    fi
 fi
-rm -rf "$W"; mkdir -p "$W/classes" "$W/lib/arm64-v8a" "$W/assets"
 cp -r "$HERE/../recipes" "$W/assets/"
 if [ -n "$ASSETS_DIR" ]; then cp -r "$ASSETS_DIR"/. "$W/assets/"; fi
 LINK_EXTRA+=(-A "$W/assets")

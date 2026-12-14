@@ -15,6 +15,8 @@
 # The resolution recipes (scripts/g2/recipes, no bytes of the game) go into the APK as assets.
 # KEYSTORE, KEYSTORE_PASS: the signing key; by default a debug key made in WORK.
 # BUILD_TOOLS: the SDK build-tools version (default 35.0.1).
+# APP_ID, APP_LABEL: the package and the name under the icon (default dev.unchartedandroid,
+# uncharted-android); another APP_ID installs beside the release, with its own saves.
 # S25=1: a build for the Galaxy S25 Ultra (Snapdragon 8 Elite) only: FEX, the renderer and the
 # loader tuned for its Oryon cores (-mcpu=oryon-1), the renderer at -O3 with ThinLTO. One by one:
 # TUNE_CPU (FEX; build_fex_android.sh), GPU_CPU, GPU_OPT, GPU_LTO (build_gpu_android.sh). A changed
@@ -143,7 +145,7 @@ if [ ! -f "$KEYSTORE" ]; then
     KEYSTORE_PASS=pass:android
 fi
 HOOKS=$WORK/adrenotools-android/src/hook
-PUBLIC=1 APP_ID=$APP_ID ASSETS_DIR=$ASSETS GAME_APP_DIR=$WORK/apk BUILD=$WORK/build SDK=$SDK \
+PUBLIC=1 APP_ID=$APP_ID APP_LABEL=${APP_LABEL:-} ASSETS_DIR=$ASSETS GAME_APP_DIR=$WORK/apk BUILD=$WORK/build SDK=$SDK \
     DEPS=$WORK/deps/prefix SDLJAVA=$WORK/deps/src/sdl3/android-project/app/src/main/java \
     KEYSTORE=$KEYSTORE KEYSTORE_PASS=${KEYSTORE_PASS:-pass:android} \
     EXTRA_LIBS="$WORK/turnip-android/libvulkan_freedreno.so $HOOKS/libmain_hook.so $HOOKS/libfile_redirect_hook.so
