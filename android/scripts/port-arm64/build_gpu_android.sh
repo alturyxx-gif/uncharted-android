@@ -6,6 +6,11 @@
 # FEX_SOURCE_DIR, FEX_BUILD_DIR, ADRENOTOOLS_SOURCE_DIR, ADRENOTOOLS_BUILD_DIR: where FEXCore
 # (build_fex_android.sh) and libadrenotools are (default: ~/src/fex, ~/src/fex-android,
 # ~/src/libadrenotools, ~/src/adrenotools-android).
+# Tuning for one phone (the defaults are the release build: generic armv8-a, no LTO, -O2):
+#   GPU_CPU=<cpu>  -mcpu for the renderer, the loader and their static libraries (oryon-1: the
+#                  Snapdragon 8 Elite of the Galaxy S25 Ultra; such a build may not run elsewhere)
+#   GPU_LTO=ON     ThinLTO of libbbgpu (gpu/CMakeLists.txt BB_LTO)
+#   GPU_OPT=-O3    the optimization level (RelWithDebInfo keeps -g -DNDEBUG)
 set -euo pipefail
 NDK=${NDK:-$HOME/android/android-ndk-r30}
 API=${API:-33}
@@ -18,6 +23,8 @@ TARGETS=${*:-bbgpu scene-resolution-test}
 # Source paths in the binaries (__FILE__ in shadPS4's log and assert messages) relative to the tree,
 # not this machine's directories. The NDK's toolchain file puts its own flags before these.
 MAP="-ffile-prefix-map=$SRC/="
+FLAGS="$MAP${GPU_CPU:+ -mcpu=$GPU_CPU}"
+OPT="${GPU_OPT:--O2} -g -DNDEBUG"
 DIRS=()
 for v in FEX_SOURCE_DIR FEX_BUILD_DIR ADRENOTOOLS_SOURCE_DIR ADRENOTOOLS_BUILD_DIR; do
     if [ -n "${!v:-}" ]; then DIRS+=("-D$v=${!v}"); fi
@@ -34,8 +41,9 @@ cmake -S "$SRC/gpu" -B "$OUT" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=$API -DANDROID_STL=c++_shared \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_FIND_ROOT_PATH="$P" -DCMAKE_PREFIX_PATH="$P" \
-    -DCMAKE_C_FLAGS="$MAP" -DCMAKE_CXX_FLAGS="$MAP" \
-    -DVulkan_INCLUDE_DIR="$P/include" -DBB_LTO=OFF -DBB_NET=OFF \
+    -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS" \
+    -DCMAKE_C_FLAGS_RELWITHDEBINFO="$OPT" -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="$OPT" \
+    -DVulkan_INCLUDE_DIR="$P/include" -DBB_LTO="${GPU_LTO:-OFF}" -DBB_NET=OFF \
     -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON "${DIRS[@]}"  # runtime_*: from the loader (or test stubs)
 cmake --build "$OUT" -j"$(nproc)" --target $TARGETS
 ls -la "$OUT"/libbbgpu.so "$OUT"/scene-resolution-test 2>/dev/null || true

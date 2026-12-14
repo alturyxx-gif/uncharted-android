@@ -15,6 +15,10 @@
 # The resolution recipes (scripts/g2/recipes, no bytes of the game) go into the APK as assets.
 # KEYSTORE, KEYSTORE_PASS: the signing key; by default a debug key made in WORK.
 # BUILD_TOOLS: the SDK build-tools version (default 35.0.1).
+# S25=1: a build for the Galaxy S25 Ultra (Snapdragon 8 Elite) only: FEX, the renderer and the
+# loader tuned for its Oryon cores (-mcpu=oryon-1), the renderer at -O3 with ThinLTO. One by one:
+# TUNE_CPU (FEX; build_fex_android.sh), GPU_CPU, GPU_OPT, GPU_LTO (build_gpu_android.sh). A changed
+# TUNE_CPU rebuilds FEX from the sources already in WORK.
 # EXTRA_APK_LIBS: more libraries for the APK's lib/arm64-v8a, for test builds only (the Khronos
 # validation layer for BB_VK_VALIDATION=1). Empty for a release.
 # Result: WORK/apk/uncharted-android.apk.
@@ -26,6 +30,10 @@ export NDK=${NDK:-$HOME/android/android-ndk-r30}
 SDK=${SDK:-$HOME/android/sdk}
 APP_ID=${APP_ID:-dev.unchartedandroid}
 PATCHES=$HERE/port-arm64/patches
+if [ "${S25:-}" = 1 ]; then
+    export TUNE_CPU=${TUNE_CPU:-oryon-1} GPU_CPU=${GPU_CPU:-oryon-1} GPU_OPT=${GPU_OPT:--O3} GPU_LTO=${GPU_LTO:-ON}
+fi
+export TUNE_CPU=${TUNE_CPU:-cortex-a78}
 
 # The pinned sources (android_deps.sh pins the renderer's dependencies).
 FEX_URL=https://github.com/FEX-Emu/FEX.git
@@ -81,7 +89,15 @@ if todo fex; then
     rm -rf "$WORK/fex-android"
     SRC=$WORK/fex OUT=$WORK/fex-android SMOKE= bash "$HERE/port-arm64/build_fex_android.sh" > "$WORK/fex.log" 2>&1 ||
         { tail -20 "$WORK/fex.log"; exit 1; }
+    echo "$TUNE_CPU" > "$WORK/fex-android/tune_cpu"
     done_step fex
+fi
+if [ "$(cat "$WORK/fex-android/tune_cpu" 2>/dev/null || echo cortex-a78)" != "$TUNE_CPU" ]; then
+    echo "== FEXCore for $TUNE_CPU"
+    rm -rf "$WORK/fex-android"
+    SRC=$WORK/fex OUT=$WORK/fex-android SMOKE= bash "$HERE/port-arm64/build_fex_android.sh" > "$WORK/fex.log" 2>&1 ||
+        { tail -20 "$WORK/fex.log"; exit 1; }
+    echo "$TUNE_CPU" > "$WORK/fex-android/tune_cpu"
 fi
 if todo turnip; then
     echo "== Turnip"
