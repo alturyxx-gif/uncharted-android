@@ -14,6 +14,7 @@
 # the port and the APK are rebuilt on every run.
 # The resolution recipes (scripts/g2/recipes, no bytes of the game) go into the APK as assets.
 # KEYSTORE, KEYSTORE_PASS: the signing key; by default a debug key made in WORK.
+# BUILD_TOOLS: the SDK build-tools version (default 35.0.1).
 # EXTRA_APK_LIBS: more libraries for the APK's lib/arm64-v8a, for test builds only (the Khronos
 # validation layer for BB_VK_VALIDATION=1). Empty for a release.
 # Result: WORK/apk/uncharted-android.apk.
@@ -43,7 +44,7 @@ need flex flex; need pkg-config pkg-config; need curl curl; need zip zip; need j
 need keytool "a JDK"; need strings binutils
 grep -qs 'Pkg.ReleaseName = r30' "$NDK/source.properties" ||
     { echo "no NDK r30 at $NDK (NDK=...)" >&2; exit 1; }
-[ -x "$SDK/build-tools/35.0.1/aapt2" ] && [ -f "$SDK/platforms/android-35/android.jar" ] ||
+[ -x "$SDK/build-tools/${BUILD_TOOLS:-35.0.1}/aapt2" ] && [ -f "$SDK/platforms/android-35/android.jar" ] ||
     { echo "the SDK at $SDK needs build-tools;35.0.1 and platforms;android-35 (sdkmanager; SDK=...)" >&2; exit 1; }
 
 if git -C "$ROOT" submodule status | grep -q '^-'; then

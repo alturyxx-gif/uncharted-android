@@ -6,7 +6,7 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 NDK=${NDK:-$HOME/android/android-ndk-r30}
 SDK=${SDK:-$HOME/android/sdk}
-BT=$SDK/build-tools/35.0.1
+BT=$SDK/build-tools/${BUILD_TOOLS:-35.0.1}
 JAR=$SDK/platforms/android-35/android.jar
 DEPS=${DEPS:-$HOME/src/android-deps/prefix}
 BUILD=${BUILD:-$HOME/src/uncharted-android-build}
