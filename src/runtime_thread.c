@@ -24,6 +24,9 @@
 #include <sys/resource.h>
 #if defined(__x86_64__)
 #include <asm/prctl.h>
+#elif defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
 #endif
 #endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
@@ -302,8 +305,18 @@ void runtime_set_guest_fpu(void) {
     uint16_t fpucw=0x037f;
     __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
     __asm__ volatile("fldcw %0" : : "m"(fpucw));
-#else
-    /* TODO(g2-arm64): MXCSR 0x9fc0 / FCW 0x037f in the guest context (guest_cpu). */
+#elif defined(__aarch64__)
+    /* g2-arm64: the guest state's MXCSR (guest_cpu_fex.cpp EnsureThread) reaches the host's FPCR
+     * only when the guest runs LDMXCSR (FEXCore's SetRoundingMode), which the games do not, so
+     * guest threads ran with the host's FPCR: no flush to zero, denormals kept. MXCSR FTZ (bit 15)
+     * is FPCR.FZ (bit 24); DAZ (bit 6) is FPCR.FIZ (bit 0), with FEAT_AFP only, as FEXCore maps
+     * it. The thread's fibers run on this thread and keep it. */
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    fpcr &= ~((UINT64_C(1) << 24) | UINT64_C(1));
+    if (value & 0x8000) fpcr |= UINT64_C(1) << 24;
+    if ((value & 0x40) && (getauxval(AT_HWCAP2) & HWCAP2_AFP)) fpcr |= UINT64_C(1);
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
 #endif
 }
 static void *host_start(void *p) {
