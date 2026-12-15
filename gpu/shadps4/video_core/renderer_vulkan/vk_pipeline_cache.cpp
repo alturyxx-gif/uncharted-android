@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -460,21 +461,27 @@ void PipelineCache::SaveDriverCache() {
         return;
     }
     std::scoped_lock lock{driver_cache_mutex};
-    driver_cache_dirty.store(0);
+    // Exit must rendezvous with the saver even after it claimed this batch.
+    const auto batch = driver_cache_dirty.exchange(0);
+    if (!batch) return;
+    auto retry = [&] { BBP_ADD(pipeline_save_failed, 1); driver_cache_dirty.fetch_add(batch, std::memory_order_relaxed); };
     auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
     if (result != vk::Result::eSuccess || data.empty()) {
-        return;
+        return retry();
     }
     auto temp = driver_cache_path;
     temp += ".tmp";
     {
         std::ofstream file{temp, std::ios::binary | std::ios::trunc};
         if (!file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()))) {
-            return;
+            return retry();
         }
+        file.close();
+        if (!file) return retry();
     }
     std::error_code ec;
     std::filesystem::rename(temp, driver_cache_path, ec);
+    if (ec) retry(); else BBP_ADD(pipeline_save_ok, 1);
 }
 
 void PipelineCache::DriverCacheSaver(std::stop_token stop) {
@@ -498,7 +505,7 @@ void PipelineCache::DriverCacheSaver(std::stop_token stop) {
 
 void PipelineCache::SaveForExit() {
     Storage::DataBase::Instance().Flush(3000);
-    if (driver_cache_dirty.load() != 0 && IsWarm()) {
+    if (IsWarm()) {
         SaveDriverCache();
     }
 }
@@ -537,6 +544,10 @@ struct CompileTimer {
         const auto ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - start)
                                 .count());
+        BBP_ADD(pipeline_compiles, 1);
+        BBP_ADD(pipeline_ns, ns);
+        if (bbp_detail && (bbp_mode == 3 || ns >= 1000000))
+            BbProfile::Named(BbProfile::Compile, id, kind, ns, 1);
         // The frame statistics count what the GPU thread itself spent (workers: kind "...-w").
         if (!worker) {
             g_bb_compile_ns += ns;
@@ -658,6 +669,8 @@ void PipelineCache::EnsureWorkerPipeline(PipelineSelection& worker_sel) {
 const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& prepared) {
     if (prepared.state.load(std::memory_order_acquire) != PreparedDraw::Ready || !IsWarm() ||
         prepared.reg_checksum != liverpool->gfx_reg_checksum) {
+        if (bbp_detail && prepared.state.load(std::memory_order_acquire) == PreparedDraw::Ready &&
+            prepared.reg_checksum != liverpool->gfx_reg_checksum) BBP_ADD(prep_checksum, 1);
         return nullptr;
     }
     // Same registers; the stage programs and their flattened user data (which also covers
@@ -681,6 +694,7 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         if (info.pgm_base != stage.pgm_base || info.flattened_ud_buf.size() != stage.flat_size ||
             std::memcmp(info.flattened_ud_buf.data(), stage.flat,
                         stage.flat_size * sizeof(u32)) != 0) {
+            BBP_ADD(prep_userdata, 1);
             return nullptr;
         }
     }
@@ -1128,7 +1142,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
         if (fetch_shader_) {
-            sel.fetch_shader = fetch_shader_;
+            sel.fetch_shader = std::move(fetch_shader_);
         }
         return true;
     };
@@ -1415,7 +1429,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                     found = true;
                     perm_idx = std::distance(program->modules.begin(), it);
                     module = it->module;
-                    fetch_shader = it->spec.fetch_shader_data;
+                    fetch_shader = std::move(spec.fetch_shader_data);
                 }
             }
             if (!found) {
@@ -1429,7 +1443,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             info.AddBindings(binding);
             worker.stages.push_back(
                 {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
-            return std::make_tuple(&info, module, fetch_shader,
+            return std::make_tuple(&info, module, std::move(fetch_shader),
                                    HashCombine(params.hash, perm_idx));
         }
         worker.failed = true;
@@ -1496,7 +1510,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             program->last_used = std::distance(program->modules.begin(), it);
             perm_idx = program->last_used;
             module = it->module;
-            fetch_shader = it->spec.fetch_shader_data;
+            fetch_shader = std::move(spec.fetch_shader_data);
         }
     }
     if (!found) {
@@ -1508,7 +1522,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 found = true;
                 perm_idx = std::distance(program->modules.begin(), it);
                 module = it->module;
-                fetch_shader = it->spec.fetch_shader_data;
+                fetch_shader = std::move(spec.fetch_shader_data);
             }
         }
         if (!found) {
@@ -1523,6 +1537,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 
             RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
             std::unique_lock lk{programs_mutex};
+            BBP_ADD(permutations, 1);
             program->AddPermut(module, std::move(spec));
             ReleaseClaim(params.hash);
             return std::make_tuple(&program->info, module, fetch_shader, perm_hash);
@@ -1530,7 +1545,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         ReleaseClaim(params.hash);
     }
     info.AddBindings(binding);
-    return std::make_tuple(&program->info, module, fetch_shader, HashCombine(params.hash, perm_idx));
+    return std::make_tuple(&program->info, module, std::move(fetch_shader), HashCombine(params.hash, perm_idx));
 }
 
 /// bbport: a draw-preparation worker translates a missing program (`spec` null) or permutation

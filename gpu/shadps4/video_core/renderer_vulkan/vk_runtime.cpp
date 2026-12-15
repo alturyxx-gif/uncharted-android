@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +113,16 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
 }
 
 void Runtime::TickFrame() {
+    static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
+    if (stats) {
+        static thread_local unsigned frames = 0;
+        if (++frames % 300 == 0) {
+            std::printf("Buffer barriers (300 frames): %llu pass breaks, %llu copy-only waits\n",
+                        static_cast<unsigned long long>(buffer_pass_breaks),
+                        static_cast<unsigned long long>(narrow_readbacks));
+            buffer_pass_breaks = narrow_readbacks = 0;
+        }
+    }
     staging_pool.TickFrame();
 }
 
@@ -231,7 +242,7 @@ void NoteHeapPipeline(const std::string& name, u32 bindings) {
 }
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
-                         std::span<const vk::BufferCopy> copies) {
+                         std::span<const vk::BufferCopy> copies, bool host_readback) {
     scheduler.EndRendering();
     if (MemCheckEnabled()) { // g2-arm64 diagnosis
         for (const auto& copy : copies) {
@@ -253,20 +264,37 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
         }
     }
 
-    bool needs_flush{};
+    bool src_written = false, dst_used = false;
     if (bounded) {
-        needs_flush = IsBufferAccessed(src, src_min, src_max - src_min) ||
-                      IsBufferAccessed(dst, dst_min, dst_max - dst_min, true);
+        src_written = IsBufferAccessed(src, src_min, src_max - src_min);
+        dst_used = IsBufferAccessed(dst, dst_min, dst_max - dst_min, true);
     } else {
         for (const auto& copy : copies) {
-            needs_flush |= IsBufferAccessed(src, copy.srcOffset, copy.size);
-            needs_flush |= IsBufferAccessed(dst, copy.dstOffset, copy.size, true);
+            src_written |= IsBufferAccessed(src, copy.srcOffset, copy.size);
+            dst_used |= IsBufferAccessed(dst, copy.dstOffset, copy.size, true);
         }
     }
-    if (needs_flush) {
+    const bool copy_only = host_readback && src_written && !dst_used && src != dst && writer_stages;
+    if (copy_only) BeforeImageAccess();
+    if (copy_only && writer_stages && image_barriers.empty()) {
+        // Dedicated staging destination. Leave the tracker intact: this dependency
+        // only covers the copy, later shader accesses must still see the hazard.
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = writer_stages,
+            .srcAccessMask = memory_barrier.srcAccessMask,
+            .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+        };
+        scheduler.Record([barrier](vk::CommandBuffer cmd) {
+            cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+        });
+        ++narrow_readbacks;
+        BBP_ADD(copy_only, 1);
+    } else if (src_written || dst_used) {
         FlushBarriers();
     }
 
+    if (host_readback) scheduler.NoteHostReadback();
     scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
                       regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
         cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
@@ -968,6 +996,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
     };
     if (src_access & WRITE_MASK) {
+        writer_stages |= src_stage;
         insert(Access::Write);
     }
     if (src_access & READ_MASK) {
@@ -995,6 +1024,12 @@ void Runtime::FlushBarriers() {
         return;
     }
 
+    BBP_ADD(barriers, 1);
+    BBP_ADD(image_barriers, dep_info.imageMemoryBarrierCount);
+    if (!dep_info.imageMemoryBarrierCount && scheduler.IsRendering()) {
+        ++buffer_pass_breaks;
+        BBP_ADD(buffer_breaks, 1);
+    }
     scheduler.EndRendering();
     scheduler.Record([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0,
                       images = scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
@@ -1008,6 +1043,7 @@ void Runtime::FlushBarriers() {
         cmdbuf.pipelineBarrier2(info);
     });
 
+    writer_stages = {};
     memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
 

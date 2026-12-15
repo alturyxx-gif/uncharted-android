@@ -37,6 +37,7 @@
 // On the G2 at U3's chapter 16 checkpoint (720p, the 30 limit): 25.2 FPS with the broken batch,
 // 22.6 with BB_SKIN_BATCH=0.
 
+#include "bb_profile.h"
 #include <dlfcn.h>
 #include <algorithm>
 #include <array>
@@ -778,6 +779,8 @@ bool Rasterizer::AddSkinJob(const ComputePipeline* pipeline,
         job.stride[i] = sharps[i].GetStride() / 4;
     }
     job.floats = floats;
+    BBP_ADD(skin_vertices, count);
+    BBP_ADD(skin_tail_lanes, (64 - (count & 63)) & 63);
     job.count = count;
     job.first_group = static_cast<u32>(batch.job_of_group[list].size());
     job.scale = kind.flat_scale ? static_cast<u32>(flat[kind.flat_scale]) : 0;

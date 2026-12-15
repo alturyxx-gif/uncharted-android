@@ -25,6 +25,7 @@
 #include "bbport_padmap.h"            // g2-arm64: the notice about a controller not set up
 #endif
 #include "bbport_settings.h"
+#include "bb_profile.h"
 #include "bbport_submit_stats.h"
 #include "bbport_toggles.h"
 #include <miniz.h>
@@ -544,6 +545,87 @@ void FpsCounter() {
 }
 
 
+// The profiler's overlay (docs/profiling.md; BB_PROFILE_OVERLAY, the in-game menu): top left,
+// clear of the FPS counter. Its numbers come from the capture writer (BbProfile::Latest, five
+// times a second), so drawing it reads no counters. Values the device does not give are shown
+// as "n/a", never as 0.
+void ProfilerOverlay() {
+    const int level = bbp_overlay;
+    if (!level) {
+        return;
+    }
+    const auto v = BbProfile::Latest();
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float pad = 12.0f * base_scale;
+    // Clear of the on-screen gamepad's L1/L2 buttons in the top left corner when it is shown.
+    float left = pad;
+#ifdef __ANDROID__
+    if (TouchPadActive()) {
+        left = viewport->WorkSize.x * 0.125f;
+    }
+#endif
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + left, viewport->WorkPos.y + pad),
+                            ImGuiCond_Always, ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.45f);
+    ImGui::Begin("##profiler", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing);
+    const ImVec4 warn{1.0f, 0.6f, 0.3f, 1.0f};
+    ImGui::Text("%.0f FPS  %.2f ms", v.fps, v.avg_ms);
+    if (level >= 2) {
+        ImGui::Text("1%% low %.0f  p99 %.1f ms", v.low, v.p99);
+        if (v.history_n > 1) {
+            ImGui::PlotLines("##ft", v.history, v.history_n, 0, nullptr, 0.0f,
+                             std::max(34.0f, v.p99 * 1.2f), ImVec2(220.0f * base_scale, 40.0f * base_scale));
+        }
+        if (v.has_gpu) {
+            ImGui::Text("GPU %.2f ms  idle %.2f ms", v.gpu, v.idle);
+        } else {
+            ImGui::TextDisabled("GPU time: detailed mode");
+        }
+        if (v.has_temp) {
+            ImGui::Text("Battery %.1f C", v.temp);
+        } else {
+            ImGui::TextDisabled("Battery temperature n/a");
+        }
+    }
+    if (level >= 3) {
+        ImGui::Separator();
+        ImGui::Text("Draws %llu  barriers %llu  faults %llu", (unsigned long long)v.draws,
+                    (unsigned long long)v.barriers, (unsigned long long)v.faults);
+        ImGui::Text("RSS %.0f MiB  free %.0f MiB", v.rss_mb, v.avail_mb);
+        ImGui::Text("CPU %.0f / %.0f MHz", v.big_mhz, v.little_mhz);
+        if (v.gpu_mhz > 0) {
+            ImGui::Text("GPU %.0f MHz", v.gpu_mhz);
+        } else {
+            ImGui::TextDisabled("GPU clock n/a to the app");
+        }
+        if (v.has_watts) {
+            ImGui::Text("Battery drain %.2f W", v.watts);
+        } else {
+            ImGui::TextDisabled("Battery drain n/a (charging?)");
+        }
+        static const char* thermal[] = {"none", "light", "moderate", "severe", "critical",
+                                        "emergency", "shutdown"};
+        if (v.thermal >= 0 && v.thermal <= 6) {
+            if (v.thermal >= 2) {
+                ImGui::TextColored(warn, "Thermal: %s", thermal[v.thermal]);
+            } else {
+                ImGui::Text("Thermal: %s", thermal[v.thermal]);
+            }
+        } else {
+            ImGui::TextDisabled("Thermal status n/a");
+        }
+        if (v.drops) {
+            ImGui::TextColored(warn, "%llu events dropped", (unsigned long long)v.drops);
+        }
+        ImGui::TextDisabled("%s %.1f MiB", !v.recording ? "Not recording" : v.paused ? "Paused" : "Recording",
+                            v.bytes / 1048576.0);
+    }
+    ImGui::End();
+}
+
 // ---- Trophy notices (NotifyTrophy): the console's "trophy earned" box, one at a time ----------
 struct Toast {
     int grade = 4;
@@ -964,7 +1046,7 @@ bool HandleEvent(const SDL_Event& event) {
 bool Visible() {
 #ifdef __ANDROID__
     return initialized && (menu_open || text_entry_active || BbSettings::Get().show_fps ||
-                           TouchPadActive() || toast_busy);
+                           TouchPadActive() || toast_busy || bbp_overlay);
 #else
     return initialized &&
            (menu_open || text_entry_active || BbSettings::Get().show_fps || toast_busy);
@@ -1261,6 +1343,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
     }
     if (BbSettings::Get().show_fps && !menu_open) {
         FpsCounter();
+    }
+    if (bbp_overlay && !menu_open) {
+        ProfilerOverlay();
     }
 #ifdef __ANDROID__
     if (!menu_open) {

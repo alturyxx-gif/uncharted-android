@@ -1,3 +1,4 @@
+#include "bb_profile.h"
 #include "bbport_write_log.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
@@ -268,6 +269,7 @@ static void StartProfileWriter() {
 #endif
 
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
+    bbp_start();
     BbSettings::Load();
 #ifdef BB_PGO_GENERATE
     StartProfileWriter();
@@ -308,6 +310,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
 #ifdef __ANDROID__
         AndroidFinishTask();
 #endif
+        bbp_stop();
         std::_Exit(0);
     });
     g_window_thread.detach();
@@ -526,6 +529,7 @@ extern "C" void bbgpu_input_sample(void) {
 
 extern "C" void bbgpu_prepare_exit(void) {
     Vulkan::FlushPipelineCacheForExit();
+    bbp_stop();
 }
 
 extern "C" int bbgpu_text_input_begin(const char* initial, const char* prompt) {

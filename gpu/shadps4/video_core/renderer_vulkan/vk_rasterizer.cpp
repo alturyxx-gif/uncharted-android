@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -300,6 +301,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     memory->SetRasterizer(this);
 
+    copy64_readbacks.reserve(256);
+    copy64_spare.reserve(256);
     GpuProfiler::Init(instance, scheduler);
     if (g_gpu_checkpoints) {
         checkpoint_ring = std::make_unique<CheckpointRecord[]>(CheckpointRingSize);
@@ -742,10 +745,28 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
     return tid == liverpool->GetGpuCommandProcessorThreadId();
 }
 
+void Rasterizer::PrunePendingWrites() {
+    // Now and then drop entries whose writes the recording thread has done: the bounds shrink.
+    if ((++pending_checks & 63) == 0) {
+        BBP_ADD(prunes, 1);
+        const auto removed = std::erase_if(pending_writes, [&](const PendingWrite& write) {
+            return draw_pipe->Reached(write.position);
+        });
+        BBP_ADD(retired_ranges, removed);
+        pending_min = ~VAddr{0};
+        pending_max = 0;
+        for (const auto& write : pending_writes) {
+            pending_min = std::min(pending_min, write.begin);
+            pending_max = std::max(pending_max, write.end);
+        }
+    }
+}
+
 void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
     if (!draw_pipe || !size) {
         return;
     }
+    PrunePendingWrites();
     // Draws write the same buffers over and over: an entry for the range only moves on.
     // bbport (Mevlock, U2 chapter 1 train flash): Head() is where the packet being prepared
     // starts, and Reached(Head()) holds as soon as the packet before it has run. A write noted by
@@ -868,18 +889,7 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     if (pending_writes.empty() || address >= pending_max || address + size <= pending_min) {
         return false;
     }
-    // Now and then drop entries whose writes the recording thread has done: the bounds shrink.
-    if ((++pending_checks & 63) == 0) {
-        std::erase_if(pending_writes, [&](const PendingWrite& write) {
-            return draw_pipe->Reached(write.position);
-        });
-        pending_min = ~VAddr{0};
-        pending_max = 0;
-        for (const auto& write : pending_writes) {
-            pending_min = std::min(pending_min, write.begin);
-            pending_max = std::max(pending_max, write.end);
-        }
-    }
+    PrunePendingWrites();
     const VAddr end = address + size;
     for (const auto& write : pending_writes) {
         if (address < write.end && write.begin < end && !draw_pipe->Reached(write.position)) {
@@ -2962,13 +2972,15 @@ bool Rasterizer::NoteCopy64Readback(const Shader::Info& stage) {
 void Rasterizer::ReadBackSmallWrittenBuffers() {
     // g2-arm64: the uncharted_Linux way (c443a3b, ReadMemoryAsync) gave way to upstream's landing
     // (0.3.11): BB_READBACK_SMALL_BUFFERS=sync means BB_READBACK_SMALL_DEFER=0 now.
-    std::vector<std::pair<VAddr, u32>> ranges;
-    std::vector<std::pair<VAddr, u32>> copy64;
+    decltype(small_written_buffers) ranges;
+    decltype(copy64_readbacks) copy64;
     {
         std::scoped_lock lk{small_written_mutex};
         ranges.swap(small_written_buffers);
         copy64.swap(copy64_readbacks);
+        copy64_readbacks.swap(copy64_spare);
     }
+    BBP_ADD(readback_ranges, ranges.size() + copy64.size());
     // The read back waits for the whole GPU queue (U3 pub: 27 instead of 46 FPS with the other
     // run of the pair at the same time). The bytes land on the landing thread instead, once the
     // work that wrote them is done, and the end-of-pipe label waits for them (landing_gate.h):
@@ -3008,6 +3020,9 @@ void Rasterizer::ReadBackSmallWrittenBuffers() {
         }
         buffer_cache.ReadMemory(address, size, false, true);
     }
+    copy64.clear();
+    std::scoped_lock lk{small_written_mutex};
+    if (copy64.capacity() > copy64_spare.capacity()) copy64_spare.swap(copy64);
 }
 
 void Rasterizer::DispatchDirect() {
@@ -3781,10 +3796,20 @@ void Rasterizer::EmitVertexBuffers() {
     auto& v = vertex_binds;
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
-    scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
+    auto& valid = scheduler.GetDynamicState().vertex_layout_valid;
+    const bool emit_layout = dynamic_input &&
+        (!valid || last_bindings != v.bindings || last_attributes != v.attributes ||
+         BbToggle::Disabled(BbToggle::DynamicStateSkips));
+    const size_t layout_bytes = emit_layout ?
+        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) : 0;
+    scheduler.ReserveRecordData(layout_bytes +
         num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
+    if (dynamic_input && !emit_layout) BBP_ADD(vertex_layout_hit, 1);
+    if (emit_layout) {
+        BBP_ADD(vertex_layout_set, 1);
+        last_bindings = v.bindings;
+        last_attributes = v.attributes;
+        valid = true;
         scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
                           attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
                               v.attributes.data(), v.attributes.size()})](
@@ -5602,7 +5627,11 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
 
 bool Rasterizer::OnWriteFault(VAddr addr, bool assume_locks) {
     DrainDrawPipe();
-    if (!InvalidateMemory(addr, 8, assume_locks)) {
+    // Preserve the conservative overlap check for deferred counter writes, but
+    // never require a mapping on the next page just to resolve this fault.
+    const auto span = std::min<u64>(8, VideoCore::PageManager::GetNextPageAddr(addr) - addr);
+    if (span < 8) BBP_ADD(edge_faults, 1);
+    if (!InvalidateMemory(addr, span, assume_locks)) {
         return false;
     }
     buffer_cache.ExtendWriteFault(addr);
@@ -5620,6 +5649,10 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
 }
 
 void Rasterizer::OnGuestFlip() {
+    if (bbp_mode) {
+        const auto id = BbProfile::FlipId(true);
+        if (bbp_detail && GpuProfiler::Get()) GpuProfiler::Get()->BeginFrame(id);
+    }
     // The age of GPU data in the buffer cache's pages (BufferCache::InvalidateMemory).
     VideoCore::g_guest_frames.fetch_add(1, std::memory_order_relaxed);
     if (StaleCheckEnabled()) {
@@ -5752,6 +5785,43 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
 void Rasterizer::UpdateViewportScissorState() const {
     const auto& regs = Regs();
 
+    auto& memo = viewport_memo;
+    const auto same = [](const auto& a, const auto& b) {
+        return std::memcmp(&a, &b, sizeof(a)) == 0;
+    };
+    if (memo.valid && !BbToggle::Disabled(BbToggle::DynamicStateSkips) &&
+        memo.clip_disabled == regs.IsClipDisabled() &&
+        same(memo.scale, target_scale) && same(memo.jitter, draw_jitter) &&
+        same(memo.screen_scissor, regs.screen_scissor) &&
+        same(memo.window_scissor, regs.window_scissor) &&
+        same(memo.generic_scissor, regs.generic_scissor) &&
+        same(memo.window_offset, regs.window_offset) &&
+        same(memo.viewport_control, regs.viewport_control) &&
+        same(memo.clipper_control, regs.clipper_control) &&
+        same(memo.mode_control, regs.mode_control) &&
+        same(memo.polygon_control, regs.polygon_control) &&
+        same(memo.viewports, regs.viewports) &&
+        (!regs.mode_control.vport_scissor_enable ||
+         same(memo.viewport_scissors, regs.viewport_scissors))) {
+        BBP_ADD(viewport_hit, 1);
+        return;
+    }
+    BBP_ADD(viewport_set, 1);
+    memo.valid = true;
+    memo.clip_disabled = regs.IsClipDisabled();
+    memo.scale = target_scale;
+    memo.jitter = draw_jitter;
+    memo.screen_scissor = regs.screen_scissor;
+    memo.window_scissor = regs.window_scissor;
+    memo.generic_scissor = regs.generic_scissor;
+    memo.window_offset = regs.window_offset;
+    memo.viewport_control = regs.viewport_control;
+    memo.clipper_control = regs.clipper_control;
+    memo.mode_control = regs.mode_control;
+    memo.polygon_control = regs.polygon_control;
+    memo.viewports = regs.viewports;
+    memo.viewport_scissors = regs.viewport_scissors;
+
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
     };
@@ -5790,7 +5860,6 @@ void Rasterizer::UpdateViewportScissorState() const {
     const auto& vp_ctl = regs.viewport_control;
     for (u32 i = 0; i < AmdGpu::NUM_VIEWPORTS; i++) {
         const auto& vp = regs.viewports[i];
-        const auto& vp_d = regs.viewport_depths[i];
         if (vp.xscale == 0) {
             continue;
         }
@@ -6184,7 +6253,7 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
 
 void Rasterizer::NoteFrameStart() {
     if (auto* profiler = GpuProfiler::Get()) {
-        profiler->BeginFrame();
+        if (!bbp_detail) profiler->BeginFrame();
     }
     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread

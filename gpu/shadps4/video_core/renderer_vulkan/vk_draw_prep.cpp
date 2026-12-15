@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: speculative draw preparation on worker threads (see vk_draw_prep.h).
 
+#include "bb_profile.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -233,14 +234,6 @@ std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
     }
     auto submission = std::make_shared<Submission>();
     submission->commands.assign(commands.begin(), commands.end());
-    ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
-        submission->num_draws += IsDirectDraw(header->type3.opcode);
-        submission->num_dispatches += IsDispatch(header->type3.opcode);
-    });
-    submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
-    submission->draw_taken = std::make_unique<std::atomic<bool>[]>(submission->num_draws);
-    submission->dispatch_taken =
-        std::make_unique<std::atomic<bool>[]>(submission->num_dispatches);
     return submission;
 }
 
@@ -277,8 +270,16 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
     // Idle helpers can starve on a busy CPU. Rather than queueing without bound, restart
     // them from the GPU thread's own state (one register copy) once the scanner lags.
     constexpr u64 MaxScanLag = 64;
-    if (!submissions.empty() && seq > tail_seq + MaxScanLag &&
-        submissions.front()->seq < seq && !submissions.front()->scanned.load()) {
+    const bool lagging = !submissions.empty() && seq > tail_seq + MaxScanLag &&
+                         submissions.front()->seq < seq && !submissions.front()->scanned.load();
+    bool diverged = seq == tail_seq && tail_checksum != reg_checksum;
+    if (!submissions.empty() && seq >= submissions.front()->seq &&
+        seq - submissions.front()->seq < submissions.size()) {
+        const auto& next = submissions[seq - submissions.front()->seq];
+        diverged |= next->scanned.load(std::memory_order_acquire) &&
+                    next->start_checksum != reg_checksum;
+    }
+    if (lagging || diverged) {
         *tail_regs = regs;
         tail_cs = cs;
         tail_seq = seq;
@@ -286,7 +287,20 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
         while (!submissions.empty() && submissions.front()->seq < seq) {
             submissions.pop_front();
         }
+        // Workers can still own old draws and deltas. Replace the scanned prefix
+        // and the scanner's possible in-flight entry, never mutate them in place.
+        if (diverged) {
+            for (auto& old : submissions) {
+                const bool scanned = old->scanned.load(std::memory_order_acquire);
+                auto fresh = std::make_shared<Submission>();
+                fresh->seq = old->seq;
+                fresh->commands = old->commands;
+                old = std::move(fresh);
+                if (!scanned) break;
+            }
+        }
         ++rebases;
+        BBP_ADD(prep_rebase, 1);
         cv.notify_all();
     }
     if (!submissions.empty() && seq >= submissions.front()->seq &&
@@ -306,10 +320,13 @@ void DrawPreparation::EndSubmission() {
 }
 
 const PreparedDraw* DrawPreparation::NextDraw() {
-    if (!current || current_draw >= current->num_draws) {
+    const u32 ordinal = current_draw++;
+    if (!current || !current->scanned.load(std::memory_order_acquire) ||
+        ordinal >= current->num_draws) {
+        if (current) BBP_ADD(prep_late, 1);
         return nullptr;
     }
-    const PreparedDraw* draw = &current->draws[current_draw++];
+    const PreparedDraw* draw = &current->draws[ordinal];
     if (BbToggle::Disabled(BbToggle::DrawPreparation)) {
         return nullptr;
     }
@@ -344,6 +361,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
     auto cs = std::make_unique<AmdGpu::ComputeProgram>();
     u64 checksum = 0;
     u64 next_seq = 0;
+    u64 scan_generation = 0;
     {
         std::unique_lock lk{mutex};
         cv.wait(lk, stop, [&] { return baseline_ready; });
@@ -361,13 +379,14 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         {
             std::unique_lock lk{mutex};
             cv.wait(lk, stop, [&] {
-                return next_seq < tail_seq ||
+                return scan_generation != rebases || next_seq < tail_seq ||
                        (!submissions.empty() && submissions.back()->seq >= next_seq);
             });
             if (stop.stop_requested()) {
                 return;
             }
-            if (next_seq < tail_seq) {
+            if (scan_generation != rebases || next_seq < tail_seq) {
+                scan_generation = rebases;
                 // Rebased by the GPU thread: continue from its state.
                 *regs = *tail_regs;
                 *cs = tail_cs;
@@ -382,14 +401,21 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         submission->cs_start = *cs;
         dirty.Clear();
         ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
+            submission->num_draws += IsDirectDraw(header->type3.opcode);
+            submission->num_dispatches += IsDispatch(header->type3.opcode);
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
             AmdGpu::Liverpool::ApplyComputeRegisterPacket(*cs, header);
         });
+        submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
+        submission->draw_taken = std::make_unique<std::atomic<bool>[]>(submission->num_draws);
+        submission->dispatch_taken =
+            std::make_unique<std::atomic<bool>[]>(submission->num_dispatches);
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
         submission->cs_end = *cs;
         {
             std::scoped_lock lk{mutex};
+            if (scan_generation != rebases) continue;
             submission->scanned.store(true, std::memory_order_release);
         }
         ++next_seq;
@@ -432,6 +458,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     // Compile assist: while pipelines are being compiled (the GPU thread and the owner of a
     // buffer meet them one after another), the other helpers replay the same buffer and build
     // the pipelines of the draws they take, so several compile at once.
+    u64 worker_generation = 0;
     u64 assisted_seq = 0;
     bool assisted_any = false;
     const auto assistable = [&]() -> std::shared_ptr<Submission> {
@@ -458,6 +485,11 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             std::unique_lock lk{mutex};
             // gpu_seq moves without the lock: keep the candidate the predicate found.
             cv.wait(lk, stop, [&] {
+                if (worker_generation != rebases) {
+                    worker_generation = rebases;
+                    position = NoPosition;
+                    assisted_any = false;
+                }
                 target = baseline_ready ? claimable() : nullptr;
                 assisting = false;
                 if (!target && baseline_ready) {
@@ -596,6 +628,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
 }
 
 void DrawPreparation::Count(bool was_used) {
+    if (was_used) BBP_ADD(prep_hit, 1); else BBP_ADD(prep_miss, 1);
     ++(was_used ? used : unused);
     static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
     // The clock is read every 1024 draws: per draw it was 8% of the GPU thread.

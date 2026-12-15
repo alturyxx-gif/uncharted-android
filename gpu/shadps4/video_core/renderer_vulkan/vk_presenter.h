@@ -48,6 +48,7 @@ struct Frame {
     s64 desired_present_ns{};
     /// g2-arm64: BB_PRESENT_TRACE: the guest's flip argument and the frame's times so far (the
     /// guest's flip, its wait, queued, taken, due; BbPresentPacing::TraceTime).
+    u64 profile_id{};
     s64 trace_arg{};
     std::array<s64, 5> trace_ns{};
 

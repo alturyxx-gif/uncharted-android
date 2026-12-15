@@ -113,6 +113,8 @@ public class Launcher extends Activity {
     private File files;
     private TextView folderText, folderInfo, prepareInfo, statusText, resolutionHint, fpsHint, padHint;
     private EditText pathEdit, extraEnv;
+    private TextView profileStatus; // the profiler card (docs/profiling.md)
+    private TextView aaHint;
     private Button accessButton, prepareButton, playButton;
     private RadioGroup resolution, fpsLimit, touchPad;
     private CompoundButton showFps, uncapped, accurateGpu, codeCache;
@@ -190,6 +192,11 @@ public class Launcher extends Activity {
         }
         String dir = intent.getStringExtra("game_dir");
         if (dir != null) setFolder(dir);
+        // adb: --es profile_mode 0-4 --es profile_overlay 0-3 (tools/profiler bench)
+        String pm = intent.getStringExtra("profile_mode");
+        if (pm != null && pm.matches("[0-4]")) prefs.edit().putString("profile_mode", pm).apply();
+        String po = intent.getStringExtra("profile_overlay");
+        if (po != null && po.matches("[0-3]")) prefs.edit().putString("profile_overlay", po).apply();
         refresh();
         if (busy) return;
         if (intent.getBooleanExtra("backup_saves", false)) {
@@ -207,6 +214,7 @@ public class Launcher extends Activity {
     protected void onResume() {
         super.onResume();
         refresh(); // back from the system's "all files access" screen
+        refreshProfileStatus(); // a game run may have added a capture
         String stop = lastStop();
         if (stop != null) status(stop);
         // Back from "install unknown apps" with an update waiting for it.
@@ -631,6 +639,38 @@ public class Launcher extends Activity {
         fpsHint = note(graphics, "No limit: above 120 FPS the game's movement timing breaks. The panel in the game has the "
                                + "same setting.");
         fpsHint.setVisibility(current.equals("0") ? View.VISIBLE : View.GONE);
+        // The game's anti-aliasing (bbport.ini "upscaler", shared with the panel in the game). FSR 3.1
+        // runs at the render size above (Native AA: this port has no FSR upscaling presets; the
+        // render size is the quality setting). Off: the game's own anti-aliasing, the least GPU time
+        // (FSR was ~4 ms of a ~19 ms frame in U3 on the S25 Ultra, docs/profiling.md).
+        label(graphics, "Anti-aliasing");
+        String aa = iniGet("upscaler");
+        if (aa == null || !(aa.equals("off") || aa.equals("fsr3") || aa.equals("taa"))) aa = "fsr3";
+        chips(graphics, new String[][] {{"off", "Off"}, {"fsr3", "FSR 3.1"}, {"taa", "TAA"}}, aa, tag -> {
+            iniPut("upscaler", tag);
+            aaHint.setText(aaHint(tag));
+        });
+        aaHint = note(graphics, aaHint(aa));
+        // Scaling the game's picture to the screen (the presenter, gpu/.../host_passes/fsr_pass.cpp):
+        // a filtered stretch, or AMD FSR 1.0 (EASU edge-aware upscaling + RCAS sharpening, BB_FSR1).
+        // FSR 1.0 makes a lower render size look sharper on the 1440p screen.
+        label(graphics, "Scaling to the screen");
+        chips(graphics, new String[][] {{"linear", "Smooth"}, {"fsr1", "FSR 1.0"}},
+              prefs.getBoolean("fsr1", false) ? "fsr1" : "linear",
+              tag -> prefs.edit().putBoolean("fsr1", tag.equals("fsr1")).apply());
+        note(graphics, "FSR 1.0: a sharper picture from the render size above (upscaling and sharpening when the "
+                     + "picture is shown); a lower render size with FSR 1.0 is the cheap way to more FPS. Smooth: "
+                     + "a plain filtered stretch.");
+        // Sharpening: FSR 3.1's own (bbport.ini "sharpen", the game's panel too) and FSR 1.0's RCAS
+        // (BB_RCAS). Both on by default in the port.
+        label(graphics, "Sharpening");
+        String sharpen = iniGet("sharpen");
+        chips(graphics, new String[][] {{"0", "Off"}, {"1", "On"}}, "0".equals(sharpen) ? "0" : "1", tag -> {
+            iniPut("sharpen", tag);
+            prefs.edit().putBoolean("rcas", tag.equals("1")).apply();
+        });
+        note(graphics, "The sharpening pass after FSR 3.1 and after FSR 1.0 (RCAS). Off: a softer picture "
+                     + "without sharpening halos.");
         showFps = toggle(graphics, "Show the frame rate", "show_fps", false);
         uncapped = toggle(graphics, "Show frames as soon as they are ready (up to the display's refresh rate)", "uncapped", true);
 
@@ -691,6 +731,8 @@ public class Launcher extends Activity {
         extraEnv.setTypeface(Typeface.MONOSPACE);
         advanced.addView(extraEnv);
         button(advanced, "Licenses", v -> showLicenses());
+
+        profilerCard(root);
 
         LinearLayout data = card(root, "Saves and logs");
         note(data, "The saves live in the app's own folder, which Android deletes with the app. Backups and copies of "
@@ -1275,6 +1317,15 @@ public class Launcher extends Activity {
             if (!envNames("BB_FEX_CODE_CACHE")) e.append("BB_FEX_CODE_CACHE=0\n");
             deleteTree(new File(files, "home/.cache/fex"));
         }
+        if (prefs.getBoolean("fsr1", false) && !envNames("BB_FSR1")) e.append("BB_FSR1=1\n");
+        if (!prefs.getBoolean("rcas", !"0".equals(iniGet("sharpen"))) && !envNames("BB_RCAS")) e.append("BB_RCAS=0\n");
+        // The profiler (GameActivity names the capture; More environment overrides).
+        String profile = prefs.getString("profile_mode", "0");
+        if (!profile.equals("0")) {
+            e.append("BB_PROFILE=").append(profile).append('\n');
+            e.append("BB_PROFILE_OVERLAY=").append(prefs.getString("profile_overlay", "1")).append('\n');
+            if (prefs.getBoolean("profile_start_paused", false)) e.append("BB_PROFILE_START_PAUSED=1\n");
+        }
         e.append(extraEnv.getText().toString().trim()).append('\n');
         writeText(new File(files, "env.txt"), e.toString());
         for (int i = 0; i < GAMES.length; i++) writeText(new File(files, "env-" + GAMES[i][0] + ".txt"), env[i]);
@@ -1714,6 +1765,89 @@ public class Launcher extends Activity {
     // ---- saves ----
 
     /** Where save backups go: shared storage survives the app (all files access). */
+    private static String aaHint(String tag) {
+        if (tag.equals("off")) return "Off: the game's own anti-aliasing. The fastest: no FSR pass on the GPU.";
+        if (tag.equals("taa")) return "TAA: the port's own temporal anti-aliasing at the render size (its GPU time is not measured yet).";
+        return "FSR 3.1: AMD's temporal anti-aliasing at the render size: the smoothest edges, about 4 ms of GPU "
+             + "time per frame on the S25 Ultra. The render size above sets the sharpness.";
+    }
+
+    // ---- The performance profiler (docs/profiling.md; tools/profiler on a computer over adb) ----
+
+    /** The captures: files/profiles/<time>-<game>-<mode>.jsonl, named by GameActivity. */
+    private File profilesDir() {
+        return new File(files, "profiles");
+    }
+
+    private File[] profileCaptures() {
+        File[] list = profilesDir().listFiles((dir, name) -> name.endsWith(".jsonl"));
+        if (list == null) return new File[0];
+        java.util.Arrays.sort(list, (a, b) -> a.getName().compareTo(b.getName()));
+        return list;
+    }
+
+    private void refreshProfileStatus() {
+        if (profileStatus == null) return;
+        File[] list = profileCaptures();
+        long bytes = 0;
+        for (File f : list) bytes += f.length();
+        String latest = list.length > 0 ? list[list.length - 1].getName() : "none";
+        profileStatus.setText(String.format(Locale.ROOT, "%d capture%s, %.1f MB in %s\nLatest: %s", list.length,
+                list.length == 1 ? "" : "s", bytes / 1048576.0, profilesDir(), latest));
+    }
+
+    private void profilerCard(LinearLayout root) {
+        LinearLayout p = collapsible(root, "Performance profiler", "profiler_open");
+        note(p, "Records frame times, CPU and GPU timings, the renderer's counters and the device's temperature, "
+              + "clocks and battery drain into a file per run, for tools/profiler on a computer (adb). Off records "
+              + "nothing. On the S25 Ultra no mode's cost showed above the ~10% that heat moves runs (FPS per GPU "
+              + "clock); Deep's per-shader GPU timing changes how passes run: use it to find, not to measure.");
+        label(p, "Recording");
+        chips(p, new String[][] {{"0", "Off"}, {"1", "Light"}, {"2", "Detailed"}, {"3", "Deep"}, {"4", "Benchmark"}},
+              prefs.getString("profile_mode", "0"), tag -> prefs.edit().putString("profile_mode", tag).apply());
+        note(p, "Light: frames, memory, device. Detailed: + CPU/GPU subsystems, GPU time per pass, threads. Deep: + "
+              + "host functions, scheduler waits, GPU time per shader. Benchmark: frames and device only, no overlay, "
+              + "for comparing builds.");
+        label(p, "Overlay in the game");
+        chips(p, new String[][] {{"0", "Off"}, {"1", "Minimal"}, {"2", "Standard"}, {"3", "Full"}},
+              prefs.getString("profile_overlay", "1"), tag -> prefs.edit().putString("profile_overlay", tag).apply());
+        toggle(p, "Start paused (resume from the game's panel or adb)", "profile_start_paused", false);
+        profileStatus = note(p, "");
+        refreshProfileStatus();
+        Flow row = row(p);
+        button(row, "Export latest", v -> {
+            File[] list = profileCaptures();
+            if (list.length == 0) {
+                status("No capture yet.");
+                return;
+            }
+            File src = list[list.length - 1];
+            File dst = new File(backups(), "profiles/" + src.getName());
+            try {
+                dst.getParentFile().mkdirs();
+                try (java.io.InputStream in = new java.io.FileInputStream(src);
+                     java.io.OutputStream out = new java.io.FileOutputStream(dst)) {
+                    byte[] buf = new byte[1 << 16];
+                    for (int n; (n = in.read(buf)) > 0;) out.write(buf, 0, n);
+                }
+                status("Capture copied to " + dst);
+            } catch (IOException e) {
+                status("Copying failed: " + e.getMessage() + " (all files access is needed for " + backups() + ")");
+            }
+        });
+        button(row, "Clear captures", v -> new android.app.AlertDialog.Builder(this)
+                .setTitle("Clear profiler captures")
+                .setMessage("Delete all " + profileCaptures().length + " captures in " + profilesDir() + "? Saves and "
+                            + "settings are not touched.")
+                .setPositiveButton("Delete", (dlg, w) -> {
+                    for (File f : profileCaptures()) f.delete();
+                    new File(profilesDir(), "latest.txt").delete();
+                    refreshProfileStatus();
+                    status("Captures deleted.");
+                })
+                .setNegativeButton("Cancel", null).show());
+    }
+
     private static File backups() {
         return new File(Environment.getExternalStorageDirectory(), "Documents/uncharted-android");
     }

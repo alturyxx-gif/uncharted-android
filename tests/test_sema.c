@@ -74,7 +74,28 @@ static void enrolled(uint32_t id,unsigned count) {
     }
     assert(!"waiter enrollment timed out");
 }
+/* Growing the ID table must not relocate a live waiter's mutex or condition. */
+static void registry_growth(void) {
+    uint32_t first, ids[128];
+    assert(create(&first,"waiting",1,0,1,NULL)==0);
+    Task task={first,1,99,5000000};
+    pthread_t thread;
+    assert(pthread_create(&thread,NULL,waiter,&task)==0);
+    enrolled(first,1);
+    for (unsigned i=0;i<128;++i) {
+        assert(create(&ids[i],"other",1,1,1,NULL)==0);
+        assert(poll_sem(ids[i],1)==0);
+    }
+    assert(runtime_sema_waiters(first)==1);
+    assert(delete_sem(first)==0);
+    assert(pthread_join(thread,NULL)==0 && (uint32_t)task.result==0x8002000d);
+    for (unsigned i=0;i<128;++i) {
+        assert(signal_sem(ids[i],1)==0);
+        assert(delete_sem(ids[i])==0);
+    }
+}
 static void concurrency(void) {
+    registry_growth();
     uint32_t id;
     assert(create(&id,"fifo",1,0,3,NULL)==0);
     Task a={id,1,99,5000000},b={id,1,99,5000000};

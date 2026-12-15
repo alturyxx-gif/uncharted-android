@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
@@ -1138,7 +1139,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, u64 laten
             frame->trace_ns = {};
         }
         const bool presented =
-            swapchain.Present(desired, trace[3] ? trace.data() : nullptr, trace_arg, latency_id);
+            swapchain.Present(desired, trace[3] ? trace.data() : nullptr, trace_arg, latency_id,
+                              last && bbp_mode ? std::exchange(frame->profile_id, 0) : 0);
         BbPresentUnlock::queue_lock = nullptr;
         if (!presented && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());

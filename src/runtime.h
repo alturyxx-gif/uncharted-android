@@ -32,6 +32,8 @@ void runtime_report(void);
 void runtime_finalize(void *dso);
 uintptr_t runtime_mutex_resolve(const char *name);
 void runtime_mutex_report(void);
+void runtime_count_switch(void);
+size_t runtime_switch_count(void);
 uintptr_t runtime_memory_resolve(const char *name);
 void runtime_memory_report(void);
 size_t runtime_memory_protect_count(void); /* g2-arm64: host_protect calls so far */

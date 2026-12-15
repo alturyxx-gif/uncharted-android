@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -67,9 +68,11 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     if (const auto it = cache.find(code);
         !BbToggle::Disabled(BbToggle::FetchShaderCache) && it != cache.end() &&
         std::memcmp(code, it->second.code.data(), it->second.code.size() * sizeof(u32)) == 0) {
+        BBP_ADD(fetch_hit, 1);
         return it->second.data;
     }
 
+    BBP_ADD(fetch_miss, 1);
     FetchShaderData data{};
     GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max());
     GcnDecodeContext decoder;
@@ -119,6 +122,7 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
             attrib.sgpr_base = loads[base_sgpr].base_sgpr;
             attrib.dword_offset = loads[base_sgpr].dword_offset;
             attrib.inst_offset = inst.control.mtbuf.offset;
+            if (attrib.inst_offset > 255) BBP_ADD(wide_offsets, 1);
             attrib.instance_data = inst.src[0].code;
             if (IsTypedBufferLoad(inst)) {
                 attrib.data_format = inst.control.mtbuf.dfmt;

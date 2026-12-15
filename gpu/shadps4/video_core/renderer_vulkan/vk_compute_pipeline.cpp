@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <boost/container/small_vector.hpp>
 
 #include "shader_recompiler/info.h"
@@ -83,7 +84,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .size = sizeof(Shader::PushData),
     };
 
-    uses_push_descriptors = binding < instance.MaxPushDescriptors();
+    uses_push_descriptors = instance.MaxPushDescriptors() != 0 && binding <= instance.MaxPushDescriptors();
+    if (uses_push_descriptors) BBP_ADD(push_layout, 1); else BBP_ADD(heap_layout, 1);
     if (!uses_push_descriptors && MemCheckEnabled()) { // g2-arm64 diagnosis
         NoteHeapPipeline(GetDebugString(), binding);
     }

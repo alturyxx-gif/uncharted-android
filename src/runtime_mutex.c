@@ -1,6 +1,7 @@
 /* Linux pthread-backed opaque PS4 mutex handles. No guest threads yet. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/shim/bb_profile.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,34 @@
 #include <unistd.h>
 typedef struct { int type; } GuestAttr;
 typedef struct { pthread_mutex_t native; } GuestMutex;
-static size_t created, locks, unlocks;
+static _Atomic size_t created, conds;
+/* Keep hot counters off shared cache lines. Slots can be reused after wrap. */
+enum Counter { Locks, Unlocks, Waits, Wakeups, Switches, NumCounters };
+typedef struct { _Alignas(64) size_t count[NumCounters]; } Stats;
+static Stats stats[256];
+static Stats *thread_stats(void) {
+    static unsigned next;
+    static _Thread_local Stats *slot;
+    static _Thread_local int initialized;
+    if (!initialized) {
+        if (getenv("BB_FRAME_STATS")) slot = &stats[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 256];
+        initialized = 1;
+    }
+    return slot;
+}
+static void count_event(enum Counter field) {
+    Stats *slot = thread_stats();
+    if (slot) __atomic_fetch_add(&slot->count[field], 1, __ATOMIC_RELAXED);
+}
+static size_t total(enum Counter field) {
+    size_t sum = 0;
+    for (unsigned i = 0; i < 256; ++i)
+        sum += __atomic_load_n(&stats[i].count[field], __ATOMIC_RELAXED);
+    return sum;
+}
+void runtime_count_switch(void) { count_event(Switches); BBP_ADD(fiber_switches,1); }
+size_t runtime_switch_count(void) { return total(Switches); }
+
 static int32_t orbis_error(int e) {
     if (!e) return 0;
     unsigned code;
@@ -81,22 +109,39 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
+    if (bbp_detail) {
+        /* Profiling (docs/profiling.md): a free mutex is a fast lock; a held one is timed until
+         * it is ours. trylock then lock gives the same results as lock for every mutex type. */
+        BBP_ADD(mutex_locks, 1);
+        int r = pthread_mutex_trylock(&(*mutex)->native);
+        if (r == 0) {
+            BBP_ADD(mutex_fast, 1);
+        } else if (r == EBUSY) {
+            const uint64_t start = bbp_now();
+            r = pthread_mutex_lock(&(*mutex)->native);
+            BBP_ADD(mutex_slow, 1);
+            BBP_ADD(mutex_wait_ns, bbp_now() - start);
+        }
+        e = orbis_error(r);
+        if (!e) count_event(Locks);
+        return e;
+    }
     e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
-    if (!e) ++locks;
+    if (!e) count_event(Locks);
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
-    if (!e) ++locks;
+    if (!e) count_event(Locks);
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
-    if (!e) ++unlocks;
+    if (!e) count_event(Unlocks);
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
@@ -120,13 +165,13 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
-    if (!e) ++locks;
+    if (!e) count_event(Locks);
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
 typedef struct { pthread_cond_t native; } GuestCond;
-static size_t conds, waits, wakeups;
+
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
@@ -160,7 +205,14 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
-    ++waits;
+    count_event(Waits);
+    if (bbp_detail) {
+        const uint64_t start = bbp_now();
+        const int r = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+        BBP_ADD(cond_waits, 1);
+        BBP_ADD(cond_wait_ns, bbp_now() - start);
+        return orbis_error(r);
+    }
     return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
 }
 /* g2-arm64 diagnosis: BB_USLEEP_STATS=1 also reports the guest's timed condition variable waits
@@ -168,7 +220,7 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
  * stack (U1's game-side stalls, findings 2026-11-01 evening: a job worker asleep on a condition
  * variable for 50-110 ms while the frame waited). */
 static int cond_stats_on(void) {
-    static int on = -1;
+    static _Thread_local int on = -1;
     if (on < 0) { const char *e = getenv("BB_USLEEP_STATS"); on = e && e[0] == '1'; }
     return on;
 }
@@ -176,7 +228,14 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
-    ++waits;
+    count_event(Waits);
+    if (bbp_detail && !cond_stats_on()) {
+        const uint64_t start = bbp_now();
+        const int r = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+        BBP_ADD(cond_waits, 1);
+        BBP_ADD(cond_wait_ns, bbp_now() - start);
+        return timed_error(r);
+    }
     if (!cond_stats_on()) return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
     struct timespec a, b, real;
     clock_gettime(CLOCK_MONOTONIC, &a);
@@ -203,12 +262,12 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
 static ABI int32_t cond_signal(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_signal(&(*cond)->native));
+    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(pthread_cond_signal(&(*cond)->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    ++wakeups; return orbis_error(pthread_cond_broadcast(&(*cond)->native));
+    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(pthread_cond_broadcast(&(*cond)->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
@@ -283,7 +342,21 @@ uintptr_t runtime_mutex_resolve(const char *name) {
     return 0;
 }
 void runtime_mutex_report(void) {
-    printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, locks, unlocks);
-    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, waits, wakeups);
+    if (!thread_stats()) {
+        printf("Runtime: mutexes created=%zu, condition variables=%zu (counts off)\n", created, conds);
+        return;
+    }
+    printf("Runtime: mutexes created=%zu, locks=%zu, unlocks=%zu\n", created, total(Locks), total(Unlocks));
+    printf("Runtime: condition variables created=%zu, waits=%zu, wakeups=%zu\n", conds, total(Waits), total(Wakeups));
 }
 
+/* Classify the actual handler, never an import name supplied by the game. */
+static int32_t fast_lock(void *p) { return mutex_lock(p); }
+static int32_t fast_trylock(void *p) { return mutex_trylock(p); }
+static int32_t fast_unlock(void *p) { return mutex_unlock(p); }
+MutexCall runtime_mutex_fast_call(const void *fn) {
+    if (fn == (const void *)mutex_lock) return fast_lock;
+    if (fn == (const void *)mutex_trylock) return fast_trylock;
+    if (fn == (const void *)mutex_unlock) return fast_unlock;
+    return NULL;
+}

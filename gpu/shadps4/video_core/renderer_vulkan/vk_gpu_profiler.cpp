@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <algorithm>
 #include <cstdlib>
 
@@ -64,6 +65,7 @@ void GpuProfiler::Stamp(vk::CommandBuffer cmdbuf, u64 key) {
     std::scoped_lock lock{mutex};
     CloseStatistics(cmdbuf);
     if (used[slice] + 1 >= SliceQueries) {
+        truncated[slice] = true;
         return; // the frame's slice is full: the rest of the frame goes to the last label
     }
     const u32 query = slice * SliceQueries + used[slice]++;
@@ -86,14 +88,15 @@ void GpuProfiler::CloseStatistics(vk::CommandBuffer cmdbuf) {
     }
 }
 
-void GpuProfiler::BeginFrame() {
+void GpuProfiler::BeginFrame(u64 id) {
     std::scoped_lock lock{mutex};
     scheduler.EndRendering();
     // g2-arm64: in stream order too; the open segment goes on in the next frame's slice.
-    scheduler.Record([this, label = current](vk::CommandBuffer cmdbuf) { NextSlice(cmdbuf, label); });
+    scheduler.Record([this, label = current, id](vk::CommandBuffer cmdbuf) { NextSlice(cmdbuf, label, id); });
 }
 
-void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
+void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label, u64 id) {
+    guest_ids[slice] = id;
     std::scoped_lock lock{mutex};
     // Close the frame: one more timestamp without a label.
     CloseStatistics(cmdbuf);
@@ -108,11 +111,12 @@ void GpuProfiler::NextSlice(vk::CommandBuffer cmdbuf, u64 label) {
         Collect(slice);
     }
     if (used[slice]) {
-        device.resetQueryPool(*pool, slice * SliceQueries, used[slice]);
+        cmdbuf.resetQueryPool(*pool, slice * SliceQueries, used[slice]);
         if (statistics_pool) {
-            device.resetQueryPool(*statistics_pool, slice * SliceQueries, used[slice]);
+            cmdbuf.resetQueryPool(*statistics_pool, slice * SliceQueries, used[slice]);
         }
     }
+    truncated[slice] = false;
     used[slice] = 0;
     keys[slice].clear();
     pending[slice] = false;
@@ -131,6 +135,8 @@ void GpuProfiler::Collect(u32 which) {
         *pool, which * SliceQueries, count, count * sizeof(u64), stamps.data(), sizeof(u64),
         vk::QueryResultFlagBits::e64);
     if (result != vk::Result::eSuccess) {
+        if (bbp_detail) BbProfile::Push({BbProfile::Gpu, bbp_now(), guest_ids[which],
+                                          {0, 0, 0, 0, 1}, {}});
         ++skipped;
         return;
     }
@@ -148,17 +154,22 @@ void GpuProfiler::Collect(u32 which) {
             fragments.clear();
         }
     }
+    s64 active_ns = 0, idle_ns = 0, invocations = 0;
+    bool incomplete = truncated[which];
     std::vector<Gap> gaps;
     for (u32 i = 0; i + 1 < count; ++i) {
         if (stamps[i + 1] < stamps[i]) {
+            incomplete = true;
             ++out_of_order;
             continue;
         }
         const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
+        (keys[which][i] == IdleKey ? idle_ns : active_ns) += s64(ms * 1e6);
         auto& total = totals[keys[which][i]];
         total.ms += ms;
         ++total.segments;
         if (!fragments.empty() && fragments[size_t(i) * 2 + 1]) {
+            invocations += fragments[size_t(i) * 2];
             total.fragments += fragments[size_t(i) * 2];
         }
         if (keys[which][i] == IdleKey) {
@@ -169,6 +180,8 @@ void GpuProfiler::Collect(u32 which) {
                             i + 2 < count ? keys[which][i + 1] : 0, u32(gaps.size())});
         }
     }
+    if (bbp_detail) BbProfile::Push({BbProfile::Gpu, bbp_now(), guest_ids[which],
+        {active_ns, idle_ns, count - 1, statistics_pool ? invocations : -1, incomplete}, {}});
     last_gap_count = u32(gaps.size());
     std::ranges::sort(gaps, [](const Gap& a, const Gap& b) { return a.ms > b.ms; });
     gaps.resize(std::min<size_t>(gaps.size(), 6));
@@ -187,6 +200,14 @@ void GpuProfiler::Print() {
     double sum = 0;
     for (const auto& [key, total] : sorted) {
         sum += total.ms;
+    }
+    if (bbp_detail) {
+        for (const auto& [key, total] : sorted) {
+            const auto it = counts.find(key);
+            BbProfile::Named(BbProfile::Label, key, described[key].c_str(), u64(total.ms * 1e6),
+                             total.segments, it == counts.end() ? 0 : it->second.draws,
+                             total.fragments);
+        }
     }
     // g2-arm64: a profiler frame runs from one display pass to the next (U1 has more than one
     // per guest frame); ms per second divided by the frame rate is ms per guest frame.

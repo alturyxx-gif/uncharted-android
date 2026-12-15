@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <unistd.h>
 #include "runtime.h"
+#include "gpu/shim/bb_profile.h"
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,7 +86,7 @@ typedef struct {
 } FiberThread;
 static _Thread_local FiberThread fiber_thread;
 static uint32_t context_size_check;
-static _Atomic uint64_t switches, fibers_started;
+static _Atomic uint64_t fibers_started;
 
 /* Not inlined: a resumed fiber may be on another thread, so the address is fetched again. */
 static __attribute__((noinline)) FiberThread *this_thread(void) {
@@ -123,7 +124,7 @@ typedef struct {
 } FiberThread;
 static _Thread_local FiberThread fiber_thread;
 static uint32_t context_size_check;
-static _Atomic uint64_t switches, fibers_started;
+static _Atomic uint64_t fibers_started;
 static FiberThread *this_thread(void) { return &fiber_thread; }
 #endif
 
@@ -317,7 +318,7 @@ static ABI int32_t fiber_run_with(GuestFiber *fiber,void *addr,uint64_t size,uin
     __asm__ volatile("mov %%rsp,%0" : "=r"(here));
     uint64_t target=context_of(fiber,here);
     use_stack(fiber,t);
-    ++switches;
+    runtime_count_switch();
     fiber_swap(&t->thread_rsp,target);
     /* Back on this thread (it never left): a fiber returned to it. */
     t=this_thread();
@@ -344,7 +345,7 @@ static ABI int32_t fiber_switch_with(GuestFiber *fiber,void *addr,uint64_t size,
     t->previous=current; t->current=fiber; t->arg_on_run_to=arg;
     uint64_t target=context_of(fiber,t->thread_rsp);
     use_stack(fiber,t);
-    ++switches;
+    runtime_count_switch();
     if (!current->addr_context) {
         uint64_t discarded;
         fiber_swap(&discarded,target); /* no context to come back to */
@@ -365,7 +366,7 @@ static ABI int32_t fiber_return_to_thread(uint64_t arg_on_return,uint64_t *arg_o
     if (!current) return FIBER_ERROR_PERMISSION;
     check_stack(current);
     t->arg_on_return=arg_on_return;
-    ++switches;
+    runtime_count_switch();
     if (!current->addr_context) {
         uint64_t discarded;
         fiber_swap(&discarded,t->thread_rsp);
@@ -421,7 +422,7 @@ static void resume(GuestFiber *fiber,const GuestContext *now,uint64_t below,uint
         if (fiber->flags&FLAG_SET_FPU) { next.mxcsr=0x9fc0; next.fcw=0x037f; }
         ++fibers_started;
     }
-    ++switches;
+    runtime_count_switch();
     guest_context_set(&next);
 }
 static ABI int32_t fiber_run_with(GuestFiber *fiber,void *addr,uint64_t size,uint64_t arg,uint64_t *ret) {
@@ -432,11 +433,15 @@ static ABI int32_t fiber_run_with(GuestFiber *fiber,void *addr,uint64_t size,uin
     if (t->current) return FIBER_ERROR_PERMISSION;
     if ((e=attach_context(fiber,addr,size))) return e;
     if (!claim(fiber)) return FIBER_ERROR_STATE;
+    /* Profiling: one switch in 64 timed (the host side: the guest state saved and the next one
+     * set; FEX's re-entry after this call returns is not in it). */
+    const uint64_t cost_start=bbp_sample64() ? bbp_now() : 0;
     GuestContext now;
     need_context(&now);
     t->thread_context=now; t->thread_ret=ret;
     t->current=fiber; t->arg_on_run_to=arg; t->arg_on_return=0;
     resume(fiber,&now,now.gpr[GUEST_RSP],arg);
+    if (cost_start) { BBP_ADD(fiber_cost_samples,1); BBP_ADD(fiber_cost_ns,bbp_now()-cost_start); }
     return 0;
 }
 static ABI int32_t fiber_run(GuestFiber *fiber,uint64_t arg,uint64_t *ret) { return fiber_run_with(fiber,NULL,0,arg,ret); }
@@ -452,11 +457,13 @@ static ABI int32_t fiber_switch_with(GuestFiber *fiber,void *addr,uint64_t size,
     if ((e=attach_context(fiber,addr,size))) return e;
     if (!claim(fiber)) return FIBER_ERROR_STATE;
     check_stack(current);
+    const uint64_t cost_start=bbp_sample64() ? bbp_now() : 0;
     GuestContext now;
     need_context(&now);
     t->current=fiber; t->arg_on_run_to=arg;
     suspend(current,&now,arg_on_run);
     resume(fiber,&now,t->thread_context.gpr[GUEST_RSP],arg);
+    if (cost_start) { BBP_ADD(fiber_cost_samples,1); BBP_ADD(fiber_cost_ns,bbp_now()-cost_start); }
     return 0;
 }
 static ABI int32_t fiber_switch(GuestFiber *fiber,uint64_t arg,uint64_t *arg_on_run) { return fiber_switch_with(fiber,NULL,0,arg,arg_on_run); }
@@ -474,7 +481,7 @@ static ABI int32_t fiber_return_to_thread(uint64_t arg_on_return,uint64_t *arg_o
     if (t->thread_ret) *t->thread_ret=arg_on_return;
     GuestContext back=t->thread_context;
     back.gpr[GUEST_RAX]=0; /* sceFiberRun returns ORBIS_OK */
-    ++switches;
+    runtime_count_switch();
     guest_context_set(&back);
     return 0;
 }
@@ -530,7 +537,11 @@ static const RuntimeExport exports[]={
 };
 uintptr_t runtime_fiber_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_fiber_report(void) {
-    printf("Runtime: fibers started=%llu, switches=%llu\n",(unsigned long long)fibers_started,(unsigned long long)switches);
+    if (!getenv("BB_FRAME_STATS")) {
+        printf("Runtime: fibers started=%llu (switch counting off)\n", (unsigned long long)fibers_started);
+        return;
+    }
+    printf("Runtime: fibers started=%llu, switches=%llu\n",(unsigned long long)fibers_started,(unsigned long long)runtime_switch_count());
 }
 
 /* g2-arm64: every registered fiber's state; a suspended one with the guest registers it waits

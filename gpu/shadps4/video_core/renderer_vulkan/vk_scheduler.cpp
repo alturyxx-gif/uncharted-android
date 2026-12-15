@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
+#include <atomic>
+#include <cstring>
 #include <thread>
 #include <chrono>
 #include <algorithm>
@@ -134,11 +137,75 @@ Scheduler::~Scheduler() {
 #endif
 }
 
+namespace {
+// Profiling: which code ended a pass that the next pass then resumed on the same attachments
+// (every such interruption costs a store and a load of each attachment on a tiler). Written by the
+// front thread only; the writer thread reads it once a second (relaxed atomics).
+struct ResumeCaller {
+    std::atomic<uintptr_t> pc{0};
+    std::atomic<u64> count{0};
+};
+constexpr size_t kResumeCallers = 64;
+ResumeCaller g_resume_callers[kResumeCallers];
+
+void NoteResume(void* caller) {
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(caller);
+    for (size_t i = 0, h = (pc >> 2) % kResumeCallers; i < kResumeCallers; ++i, h = (h + 1) % kResumeCallers) {
+        const uintptr_t cur = g_resume_callers[h].pc.load(std::memory_order_relaxed);
+        if (cur == pc || cur == 0) {
+            if (cur == 0) g_resume_callers[h].pc.store(pc, std::memory_order_relaxed);
+            g_resume_callers[h].count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void ResumeReport(void* file, uint64_t now) {
+    FILE* f = static_cast<FILE*>(file);
+    std::fprintf(f, "{\"type\":\"pass_resumes\",\"ns\":%llu,\"callers\":[", (unsigned long long)now);
+    bool first = true;
+    for (auto& c : g_resume_callers) {
+        const uintptr_t pc = c.pc.load(std::memory_order_relaxed);
+        if (!pc) continue;
+        uintptr_t offset = pc;
+        const char* lib = "?";
+#ifndef _WIN32
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fbase) {
+            offset = pc - reinterpret_cast<uintptr_t>(info.dli_fbase);
+            if (info.dli_fname) {
+                const char* slash = std::strrchr(info.dli_fname, '/');
+                lib = slash ? slash + 1 : info.dli_fname;
+            }
+        }
+#endif
+        std::fprintf(f, "%s{\"lib\":\"%s\",\"offset\":\"0x%llx\",\"count\":%llu}", first ? "" : ",", lib,
+                     (unsigned long long)offset, (unsigned long long)c.count.load(std::memory_order_relaxed));
+        first = false;
+    }
+    std::fputs("]}\n", f);
+}
+} // namespace
+
 void Scheduler::BeginRendering(const RenderState& new_state) {
     FrontCheck check{this, "BeginRendering"};
     if (is_rendering && render_state == new_state) {
         return;
     }
+    if (bbp_detail && !is_rendering && have_last_ended && new_state == last_ended_state) {
+        static const bool registered = (bbp_add_reporter(ResumeReport), true);
+        (void)registered;
+        BBP_ADD(pass_resumes, 1);
+        u64 loads = 0;
+        for (u32 i = 0; i < new_state.num_color_attachments; ++i)
+            loads += new_state.color_attachments[i].image_view && !new_state.color_attachments[i].is_clear;
+        const auto& d = new_state.depth_stencil_attachment;
+        loads += (d.has_depth && !d.depth_clear) + (d.has_stencil && !d.stencil_clear);
+        BBP_ADD(pass_resume_loads, loads);
+        NoteResume(last_end_caller);
+    }
+    if (is_rendering) BBP_ADD(pass_switches, 1);
+    BBP_ADD(passes, 1);
     EndRendering();
     is_rendering = true;
     render_state = new_state;
@@ -174,6 +241,20 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
 
+    if (bbp_detail) {
+        u64 stores = db.has_depth + db.has_stencil;
+        u64 clears = (db.has_depth && db.depth_clear) + (db.has_stencil && db.stencil_clear);
+        for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
+            if (color_attachments[i].imageView) {
+                ++stores;
+                clears += render_state.color_attachments[i].is_clear;
+            }
+        }
+        BBP_ADD(attachment_stores, stores);
+        BBP_ADD(attachment_clears, clears);
+        BBP_ADD(attachment_loads, stores - clears);
+        BBP_ADD(attachment_pixels, (2*stores-clears)*render_state.width*render_state.height*render_state.num_layers);
+    }
     const vk::RenderingInfo rendering_info = {
         .renderArea =
             {
@@ -205,12 +286,17 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     });
 }
 
-void Scheduler::EndRendering() {
+[[gnu::noinline]] void Scheduler::EndRendering() {
     FrontCheck check{this, "EndRendering"};
     if (!is_rendering) {
         return;
     }
     is_rendering = false;
+    if (bbp_detail) {
+        last_ended_state = render_state;
+        have_last_ended = true;
+        last_end_caller = __builtin_return_address(0);
+    }
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
 }
 
@@ -670,11 +756,14 @@ bool DeferredSubmitWanted() {
 namespace {
 /// g2-arm64: ends a command buffer that is about to be submitted; with read backs from mapped
 /// GPU memory (g_host_read_barrier) its writes are made visible to the host first.
-void EndForSubmission(vk::CommandBuffer cmdbuf) {
-    if (g_host_read_barrier) {
+void EndForSubmission(vk::CommandBuffer cmdbuf, bool readback) {
+    if (readback) BBP_ADD(readback_batches, 1);
+    if (g_host_read_barrier || readback) {
         const vk::MemoryBarrier2 to_host = {
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .srcStageMask = g_host_read_barrier ? vk::PipelineStageFlagBits2::eAllCommands
+                                                : vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = g_host_read_barrier ? vk::AccessFlagBits2::eMemoryWrite
+                                                 : vk::AccessFlagBits2::eTransferWrite,
             .dstStageMask = vk::PipelineStageFlagBits2::eHost,
             .dstAccessMask = vk::AccessFlagBits2::eHostRead,
         };
@@ -764,10 +853,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
                        [] { return std::string{"(between submissions: GPU idle)"}; });
     }
     steps.Step("end rendering");
+    const bool readback = std::exchange(host_readback, false);
     if (defer && IsRecordingDeferred()) {
         ++deferred_submits_issued;
-        Record([this, info, signal_value](vk::CommandBuffer cmdbuf) mutable {
-            SubmitRecorded(cmdbuf, info, signal_value);
+        Record([this, info, signal_value, readback](vk::CommandBuffer cmdbuf) mutable {
+            SubmitRecorded(cmdbuf, info, signal_value, readback);
         });
         // Commands recorded from here on go to the next command buffer: its dynamic state
         // starts unset.
@@ -784,7 +874,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     // Guest memory copies into staging read by this submission (copy threads).
     WaitHostCopies();
     steps.Step("host copies");
-    EndForSubmission(current_cmdbuf);
+    EndForSubmission(current_cmdbuf, readback);
     steps.Step("end cmdbuf");
     QueueSubmit(current_cmdbuf, info, signal_value); // steps "submit prep", "vkQueueSubmit"
     work_semaphore.Refresh();
@@ -796,13 +886,13 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     steps.Step("pending ops");
 }
 
-void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value) {
+void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value, bool readback) {
     // Guest memory copies into staging read by this submission: this thread ran its own
     // (RecordHostCopy) before; the copy threads' may still run.
     BbSubmitStats::Steps steps{"recorded submit"}; // g2-arm64 diagnosis: BB_SUBMIT_STATS
     BbCopy::WaitAsync();
     steps.Step("host copies");
-    EndForSubmission(cmdbuf);
+    EndForSubmission(cmdbuf, readback);
     steps.Step("end cmdbuf");
     {
         BbSubmitStats::TimedLock lk{submit_mutex, "recorded submit"};
@@ -867,7 +957,10 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
     static const bool submit_stats = std::getenv("BB_SYNC_STATS") != nullptr; // g2-arm64
     const auto t0 = submit_stats ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
+    const auto submit_start_ns = bbp_detail ? bbp_now() : 0;
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    BBP_ADD(submit_ns, bbp_now() - submit_start_ns);
+    BBP_ADD(submits, 1);
     BbSubmitStats::StepHere("vkQueueSubmit");
     if (submit_result == vk::Result::eErrorDeviceLost) {
         std::printf("Device lost during submit\n");

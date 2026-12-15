@@ -39,10 +39,10 @@ namespace Serialization {
 static constexpr u32 ShaderBinaryVersion = 15u;
 // g2-arm64: 8 Info::cs_split_safe, 9 T# tables, 10 merged with upstream 0.3.9, 11 T# tables of
 // 128 entries, 12 upstream 0.3.11's cs_split_eligible in place of cs_split_safe
-static constexpr u32 ShaderMetaVersion = 12u;
+static constexpr u32 ShaderMetaVersion = 13u;
 // g2-arm64: 6 HwComputeRuntimeInfo::split_factor, 7 merged with upstream 0.3.9, 8 upstream
 // 0.3.11's indirect in place of split_factor
-static constexpr u32 PipelineKeyVersion = 8u;
+static constexpr u32 PipelineKeyVersion = 9u;
 /// bbport (BilalReloaded): the cache name of a shader's SPIR-V. Shaders that gained multi-wave
 /// LDS barriers get a new name, so their binaries cached before the fix are not found and only
 /// those shaders recompile.

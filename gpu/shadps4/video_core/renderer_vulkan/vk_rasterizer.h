@@ -134,6 +134,7 @@ public:
     void RetireSubmission();
     /// Stage A: guest memory the recording thread will write for work handed to it (storage
     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
+    void PrunePendingWrites();
     void NotePendingGpuWrite(VAddr address, u64 size);
     /// g2-arm64: guest memory the recording thread will read for work handed to it (buffers it
     /// binds from guest memory, images, index and indirect buffers): a guest memory copy the
@@ -401,7 +402,8 @@ private:
     VideoCore::BufferCache buffer_cache;
     VideoCore::TextureCache texture_cache;
     std::mutex small_written_mutex;
-    std::vector<std::pair<VAddr, u32>> small_written_buffers;
+    boost::container::static_vector<std::pair<VAddr, u32>, 16> small_written_buffers;
+    std::vector<std::pair<VAddr, u32>> copy64_spare;
     std::vector<std::pair<VAddr, u32>> copy64_readbacks; ///< NoteCopy64Readback; small_written_mutex
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
@@ -510,6 +512,25 @@ private:
     }
     boost::container::static_vector<ImageBindingInfo, Shader::NUM_IMAGE_DESCRIPTORS>
         image_bindings;
+    // Scheduler invalidation re-emits its retained converted viewport arrays.
+    struct ViewportMemo {
+        bool valid{};
+        bool clip_disabled{};
+        std::array<float, 2> scale{}, jitter{};
+        decltype(AmdGpu::Regs::screen_scissor) screen_scissor{};
+        decltype(AmdGpu::Regs::window_scissor) window_scissor{};
+        decltype(AmdGpu::Regs::generic_scissor) generic_scissor{};
+        decltype(AmdGpu::Regs::window_offset) window_offset{};
+        decltype(AmdGpu::Regs::viewport_control) viewport_control{};
+        decltype(AmdGpu::Regs::clipper_control) clipper_control{};
+        decltype(AmdGpu::Regs::mode_control) mode_control{};
+        decltype(AmdGpu::Regs::polygon_control) polygon_control{};
+        decltype(AmdGpu::Regs::viewports) viewports{};
+        decltype(AmdGpu::Regs::viewport_scissors) viewport_scissors{};
+    };
+    mutable ViewportMemo viewport_memo;
+    VertexInputs<vk::VertexInputAttributeDescription2EXT> last_attributes;
+    VertexInputs<vk::VertexInputBindingDescription2EXT> last_bindings;
     struct VertexBinds {
         VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
         VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;

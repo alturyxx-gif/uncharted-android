@@ -138,6 +138,18 @@ ASSETS=$WORK/assets
 rm -rf "$ASSETS"; mkdir -p "$ASSETS"
 PORT=$ROOT FEX=$WORK/fex MESA=$WORK/mesa ADRENOTOOLS=$WORK/libadrenotools DEPS=$WORK/deps \
     bash "$HERE/g2/game_app/licenses.sh" "$ASSETS/licenses.txt" > /dev/null
+# The build's identity for the profiler's capture metadata (docs/profiling.md).
+{
+    echo "revision=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+    echo "uncommitted_files=$(git -C "$ROOT" status --porcelain --ignore-submodules=all 2>/dev/null | wc -l)"
+    echo "diff_hash=$(git -C "$ROOT" diff HEAD --ignore-submodules=all 2>/dev/null | sha1sum | cut -c1-12)"
+    echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "tune_cpu=$TUNE_CPU"
+    echo "gpu_cpu=${GPU_CPU:-generic}"
+    echo "gpu_opt=${GPU_OPT:--O2}"
+    echo "gpu_lto=${GPU_LTO:-OFF}"
+    echo "label=${BUILD_LABEL:-}"
+} > "$ASSETS/build.txt"
 KEYSTORE=${KEYSTORE:-$WORK/debug.keystore}
 if [ ! -f "$KEYSTORE" ]; then
     keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android -alias androiddebugkey \

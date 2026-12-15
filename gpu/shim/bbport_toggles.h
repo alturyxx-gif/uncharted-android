@@ -89,6 +89,10 @@ enum : std::uint64_t {
     /// TextureCache::GetSampler answers repeated samplers from a per-thread table within a GC
     /// tick (no hash, no lock): ~5% of the draw recording thread in U1 chapter 2.
     SamplerMemo = 1ull << 63,
+    /// Viewports/scissors and the dynamic vertex layout are not recorded again when unchanged
+    /// since the previous draw (findings F22, F27; the profiler's viewport_hit and
+    /// vertex_layout_hit count the skips). On by default; set for A/B runs.
+    DynamicStateSkips = 1ull << 62,
     // Bits 20-29 are used as raw debug toggles by the camera/object motion and the upscaler.
 };
 inline bool Disabled(std::uint64_t bit) {
@@ -128,10 +132,15 @@ inline std::atomic<std::uint64_t> gpu_frames{0};
 inline std::atomic<std::uint64_t> t_resident{0}, t_protect{0}, t_image_create{0}, t_refresh{0},
     t_staging{0}, t_host_wait{0}, t_copy{0}, copy_bytes{0}, t_read_faults{0}, read_faults{0},
     t_write_faults{0}, t_copy_cpu{0}, copy_sys_us{0}, copy_minflt{0};
-/// Diagnostics are collected only with BB_FRAME_STATS=1.
+/// Diagnostics are collected only with BB_FRAME_STATS=1, or while the profiler records in its
+/// detailed or deep mode (BB_PROFILE=2/3 with BB_PROFILE_PATH; docs/profiling.md), which reads
+/// them cumulatively. Only BB_FRAME_STATS prints them (and resets some every 5 s).
 inline const bool enabled = [] {
     const char* env = std::getenv("BB_FRAME_STATS");
-    return env && env[0] == '1';
+    const char* profile = std::getenv("BB_PROFILE");
+    const char* path = std::getenv("BB_PROFILE_PATH");
+    return (env && env[0] == '1') ||
+           (path && *path && profile && (profile[0] == '2' || profile[0] == '3'));
 }();
 struct Timer {
     std::atomic<std::uint64_t>& total;

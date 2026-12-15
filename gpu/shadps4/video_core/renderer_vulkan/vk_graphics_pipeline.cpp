@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <algorithm>
 #include <utility>
 #include <boost/container/small_vector.hpp>
@@ -572,7 +573,8 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     }
     // g2-arm64 experiment: BB_NO_PUSH_DESCRIPTORS=1 binds descriptor sets instead.
     static const bool no_push_descriptors = std::getenv("BB_NO_PUSH_DESCRIPTORS") != nullptr;
-    uses_push_descriptors = binding < instance.MaxPushDescriptors() && !no_push_descriptors;
+    uses_push_descriptors = instance.MaxPushDescriptors() != 0 && binding <= instance.MaxPushDescriptors() && !no_push_descriptors;
+    if (uses_push_descriptors) BBP_ADD(push_layout, 1); else BBP_ADD(heap_layout, 1);
     if (!uses_push_descriptors && MemCheckEnabled()) { // g2-arm64 diagnosis
         NoteHeapPipeline(GetDebugString(), binding);
     }

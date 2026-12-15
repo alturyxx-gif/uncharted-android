@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
@@ -916,6 +917,11 @@ void Instance::CollectDeviceParameters() {
                 IsIntegrated() ? " (integrated)" : "", static_cast<unsigned long long>(vram >> 20),
                 driver_name.c_str(), driver.driverInfo.data(), api_version.c_str());
     std::fflush(stdout);
+    // The capture's metadata (docs/profiling.md).
+    BbProfile::Note("gpu", model_name.c_str());
+    BbProfile::Note("vk_driver", driver_name.c_str());
+    BbProfile::Note("vk_driver_info", driver.driverInfo.data());
+    BbProfile::Note("vk_api", api_version.c_str());
     LOG_INFO(Render_Vulkan, "GPU_Vendor: {}", vendor_name);
     LOG_INFO(Render_Vulkan, "GPU_Model: {}", model_name);
     LOG_INFO(Render_Vulkan, "GPU_Integrated: {}", IsIntegrated() ? "Yes" : "No");

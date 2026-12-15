@@ -42,6 +42,7 @@
 // The `Display cadence` line counts the presents whose timing never came back (not shown: replaced
 // before SurfaceFlinger took them, or the timing lost).
 
+#include "bb_profile.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -100,7 +101,7 @@ inline bool Trace() {
         const char* env = std::getenv("BB_PRESENT_TRACE");
         return env && env[0] == '1';
     }();
-    return trace;
+    return trace || bbp_detail;
 }
 
 /// BB_PRESENT_TRACE: the guest's flips (gnmdriver, the guest's thread): its flip argument, when it
@@ -251,7 +252,7 @@ inline void NoteShown(uint32_t id, int64_t desired, int64_t actual, int64_t marg
     } else if (last_id && id > last_id + 1 && id - last_id < 1000) {
         not_shown += id - last_id - 1;
     }
-    if (Trace() && desired) {
+    if (Trace() && !bbp_detail && desired) {
         const FrameTrace& trace = frame_traces[id % 64];
         if (trace.id == id && trace.t[kTaken]) {
             const auto ms = [](int64_t ns) { return ns / 1e6; };

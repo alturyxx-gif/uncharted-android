@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +52,11 @@ void Swapchain::Create(u32 width_, u32 height_) {
     if (!SetSurfaceProperties()) {
         surface_lost = true;
         return;
+    }
+    if (bbp_mode) {
+        char size[48];
+        std::snprintf(size, sizeof(size), "%ux%u (%u images)", extent.width, extent.height, image_count);
+        BbProfile::Note("display", size);
     }
 
     const std::array queue_family_indices = {
@@ -202,7 +208,7 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
-bool Swapchain::Present(s64 desired_present_ns, const s64* trace, s64 trace_arg, u64 latency_id) {
+bool Swapchain::Present(s64 desired_present_ns, const s64* trace, s64 trace_arg, u64 latency_id, u64 profile_id) {
     // bbport: low latency mode (vk_low_latency.h): the game's frame carries its frame id.
     const vk::PresentIdKHR present_id_info{
         .swapchainCount = 1,
@@ -236,6 +242,7 @@ bool Swapchain::Present(s64 desired_present_ns, const s64* trace, s64 trace_arg,
         BbPresentPacing::NotePresented(present_id, trace_arg, trace, BbPresentPacing::NowNs());
     }
     LowLatency::PresentStart(latency_id);
+    const auto start_ns = profile_id ? bbp_now() : 0;
     auto result = instance.GetPresentQueue().presentKHR(present_info);
     LowLatency::PresentEnd(latency_id);
 #ifdef __ANDROID__
@@ -256,6 +263,9 @@ bool Swapchain::Present(s64 desired_present_ns, const s64* trace, s64 trace_arg,
     }
 
     frame_index = (frame_index + 1) % image_count;
+    if (profile_id && !needs_recreation)
+        BbProfile::Frame(profile_id, present_id, trace_arg, trace, start_ns, bbp_now(),
+                         GetExtent().width, GetExtent().height);
     NotePresentTimes();
 
     return !needs_recreation;
@@ -274,6 +284,8 @@ void Swapchain::NotePresentTimes() {
         return;
     }
     for (u32 i = 0; i < count; ++i) {
+        if (bbp_mode) BbProfile::Push({BbProfile::Shown, bbp_now(), past[i].presentID,
+            {s64(past[i].desiredPresentTime), s64(past[i].actualPresentTime), s64(past[i].presentMargin)}, {}});
         BbPresentPacing::NoteShown(past[i].presentID, s64(past[i].desiredPresentTime),
                                    s64(past[i].actualPresentTime), s64(past[i].presentMargin));
     }

@@ -17,6 +17,7 @@
 #include "bbport_overlay_android.h"
 #include "bbport_padmap.h"
 #include "bbport_settings.h"
+#include "bb_profile.h"
 #include "core/emulator_settings.h"
 
 extern "C" void runtime_restart(void);
@@ -243,6 +244,30 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
                                 "(screen: %u Hz)", BbDisplayRefreshHz());
         } else {
             ImGui::TextDisabled("%d FPS at most (screen: %u Hz)", effective, BbDisplayRefreshHz());
+        }
+
+        // The profiler build (docs/profiling.md): its overlay and the recording, live.
+        if (bbp_mode) {
+            Section("Profiler");
+            const auto view = BbProfile::Latest();
+            if (bbp_mode != 4) {
+                static const char* levels[] = {"Off", "Minimal", "Standard", "Full"};
+                int level = bbp_overlay;
+                if (Segmented("profile_overlay", level, levels, 4)) {
+                    bbp_overlay = level;
+                }
+            }
+            static const char* modes[] = {"off", "light", "detailed", "deep", "benchmark"};
+            ImGui::TextDisabled("Mode %s, %s, %.1f MiB written", modes[bbp_mode],
+                                !view.recording ? "not recording" : view.paused ? "paused" : "recording",
+                                view.bytes / 1048576.0);
+            if (ImGui::Button(view.paused ? "Resume recording" : "Pause recording")) {
+                bbp_pause(!view.paused);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Mark this moment")) {
+                bbp_mark("menu mark");
+            }
         }
 
         Section("On-screen gamepad");

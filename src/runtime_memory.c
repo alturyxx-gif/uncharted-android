@@ -659,7 +659,7 @@ static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type
     if (error) return NO_MEMORY;
     for (; i<vma_count && vmas[i].start<end; ++i) { vmas[i].prot=prot; if (type>=0) vmas[i].type=type; }
     queue_hook(HOOK_INVALIDATE,start,end-start);
-    ++protects;
+    __atomic_fetch_add(&protects, 1, __ATOMIC_RELAXED);
     return 0;
 }
 static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
@@ -993,7 +993,7 @@ void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int 
         int guest=host_prot(vmas[i].prot);
         int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
         host_protect(a,b-a,guest & want);
-        ++protects; /* g2-arm64: the Memory line prints the rate */
+        __atomic_fetch_add(&protects, 1, __ATOMIC_RELAXED); /* g2-arm64: the Memory line prints the rate */
     }
     read_unlock();
 }
@@ -1007,11 +1007,11 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     return result;
 }
 /* g2-arm64: how many host_protect calls so far (the Memory line prints the rate). */
-size_t runtime_memory_protect_count(void) { return protects; }
+size_t runtime_memory_protect_count(void) { return __atomic_load_n(&protects, __ATOMIC_RELAXED); }
 void runtime_memory_report(void) {
     printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",
            allocations, maps, live_bytes, POOL_SIZE);
     printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu, queries=%zu, regions=%zu\n",
-           flexible_maps, flexible_bytes, protects, queries, vma_count);
+           flexible_maps, flexible_bytes, runtime_memory_protect_count(), queries, vma_count);
 }
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -157,6 +158,7 @@ void Semaphore::Refresh() {
     u64 counter{};
     do {
         this_tick = gpu_tick.load(std::memory_order_acquire);
+        BBP_ADD(timeline_queries, 1);
         auto [counter_result, cntr] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
         // bbport: a lost device ends through DeviceLost (the driver's fault report, the stall
         // report); the assertion below printed only "ErrorDeviceLost" (batch A start-up loss,

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <chrono>
 #include <algorithm>
 #include <array>
@@ -184,6 +185,8 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
         .imageExtent = {image.info.size.width, image.info.size.height, image.info.size.depth},
     };
     runtime.DownloadImage(&image, download.buffer, std::span{&image_download, 1});
+    BBP_ADD(readback_bytes, download_size);
+    scheduler.NoteHostReadback();
     if (sync) {
         scheduler.Finish();
         download.Invalidate();
@@ -242,6 +245,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
 
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     std::scoped_lock lock{mutex};
+    BBP_ADD(tex_invalidations, 1);
     const auto pages_start = PageManager::GetPageAddr(addr);
     const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
     ForEachImageInRegion(pages_start, pages_end - pages_start, [&](ImageId image_id, Image& image) {
@@ -1225,6 +1229,14 @@ void TextureCache::RefreshImage(Image& image) {
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth, float extra_lod_bias) {
+    // Snapshot once, before locking. The guest can edit the table in place.
+    Sampler::Border border;
+    if (sampler.border_color_type == AmdGpu::BorderColor::Custom &&
+        instance.IsCustomBorderColorSupported()) {
+        if (const auto* table = border_color_base.Address<std::array<u32, 4>*>()) {
+            border = table[sampler.border_color_ptr.Value()];
+        }
+    }
     // bbport (SamplerMemo): every sampler of every draw came here (U1 chapter 2: ~2 million a
     // second on the draw recording thread, a hash and a lock each, ~5% of that thread). A small
     // per-thread table answers repeats. An entry is trusted only within the GC tick it was last
@@ -1232,6 +1244,7 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     // unused for several ticks, cannot have freed it.
     struct MemoEntry {
         AmdGpu::Sampler sampler;
+        Sampler::Border border;
         u32 bias_bits;
         bool is_depth;
         const TextureCache* owner;
@@ -1251,20 +1264,23 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
         slot = &memo[mix >> 56];
         const u64 tick = gc_tick;
         if (slot->owner == this && slot->tick == tick && slot->is_depth == is_depth &&
-            slot->bias_bits == bias_bits &&
+            slot->bias_bits == bias_bits && slot->border == border &&
             std::memcmp(&slot->sampler, &sampler, sizeof(sampler)) == 0) {
+            BBP_ADD(sampler_hit, 1);
             return slot->handle;
         }
     }
+    BBP_ADD(sampler_miss, 1);
     // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
-    const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
+    u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
                                  u64(bias_bits));
 
+    if (border) hash = HashCombine(hash, XXH3_64bits(border->data(), sizeof(*border)));
     std::scoped_lock lock{samplers_mutex};
     if (slot) {
-        *slot = {sampler, bias_bits, is_depth, this, gc_tick, {}};
+        *slot = {sampler, border, bias_bits, is_depth, this, gc_tick, {}};
     }
-    const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
+    const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border,
                                                         is_depth, extra_lod_bias);
     if (new_sampler) {
         samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -144,6 +145,7 @@ void VideoOutDriver::Close(s32 handle) {
         buffer.group_index = -1;
     }
 
+    std::scoped_lock events_lock{main_port.event_mutex};
     // Clear events
     for (auto event : main_port.flip_events) {
         auto equeue = Kernel::GetEqueue(event);
@@ -527,7 +529,10 @@ void VideoOutDriver::Flip(const Request& req) {
     }
 
     // Trigger flip events for the port.
-    for (auto event : port->flip_events) {
+    thread_local VideoOutPort::Events flip_snapshot;
+    port->SnapshotEvents(flip_snapshot, port->flip_events);
+    BBP_ADD(flip_events, flip_snapshot.size());
+    for (auto event : flip_snapshot) {
         auto equeue = Kernel::GetEqueue(event);
         if (equeue != nullptr) {
             equeue->TriggerEvent(
@@ -679,6 +684,10 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 
     {
         std::scoped_lock lock{mutex};
+        if (frame && bbp_mode) {
+            frame->profile_id = is_eop ? BbProfile::FlipId() : BbProfile::FlipId(true);
+            frame->trace_arg = flip_arg;
+        }
         requests.push({
             .frame = frame,
             .port = port,
@@ -822,6 +831,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                 last_hint = hint;
                 runtime_frame_time_hint(hint);
             }
+            if (bbp_detail && request.frame && !refreshes) {
+                const auto guest = BbPresentPacing::FindGuestFlip(request.flip_arg);
+                request.frame->trace_ns = {guest.guest_ns, guest.waited_ns, request.queued_ns,
+                                           BbPresentPacing::NowNs(), 0};
+            }
             if (!refreshes || !request.frame) {
                 pacer.Reset();
                 next_flip = next_slot(next_flip);
@@ -890,8 +904,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
             std::scoped_lock lock{main_port.vo_mutex};
 
-            // Trigger flip events for the port
-            for (auto event : main_port.vblank_events) {
+            thread_local VideoOutPort::Events vblank_snapshot;
+            main_port.SnapshotEvents(vblank_snapshot, main_port.vblank_events);
+            BBP_ADD(vblank_events, vblank_snapshot.size());
+            for (auto event : vblank_snapshot) {
                 auto equeue = Kernel::GetEqueue(event);
                 if (equeue != nullptr) {
                     equeue->TriggerEvent(

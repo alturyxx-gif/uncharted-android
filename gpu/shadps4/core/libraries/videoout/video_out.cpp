@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -71,9 +72,12 @@ s32 PS4_SYSV_ABI sceVideoOutAddFlipEvent(Kernel::OrbisKernelEqueue eq, s32 handl
     event.event.fflags = 0;
     event.event.data = 0;
     event.data = port;
+    std::scoped_lock lock{port->event_mutex};
     equeue->AddEvent(event);
 
-    port->flip_events.push_back(eq);
+    if (std::ranges::find(port->flip_events, eq) == port->flip_events.end()) {
+        port->flip_events.push_back(eq);
+    }
     return ORBIS_OK;
 }
 
@@ -87,8 +91,12 @@ s32 PS4_SYSV_ABI sceVideoOutDeleteFlipEvent(Kernel::OrbisKernelEqueue eq, s32 ha
     if (equeue == nullptr) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
     }
-    equeue->RemoveEvent(handle, Kernel::OrbisKernelEvent::Filter::VideoOut);
-    port->flip_events.erase(find(port->flip_events.begin(), port->flip_events.end(), eq));
+    std::scoped_lock lock{port->event_mutex};
+    auto it = std::ranges::find(port->flip_events, eq);
+    if (it == port->flip_events.end()) return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
+    equeue->RemoveEvent(static_cast<u64>(OrbisVideoOutInternalEventId::Flip),
+                        Kernel::OrbisKernelEvent::Filter::VideoOut);
+    port->flip_events.erase(it);
     return ORBIS_OK;
 }
 
@@ -113,9 +121,12 @@ s32 PS4_SYSV_ABI sceVideoOutAddVblankEvent(Kernel::OrbisKernelEqueue eq, s32 han
     event.event.fflags = 0;
     event.event.data = 0;
     event.data = port;
+    std::scoped_lock lock{port->event_mutex};
     equeue->AddEvent(event);
 
-    port->vblank_events.push_back(eq);
+    if (std::ranges::find(port->vblank_events, eq) == port->vblank_events.end()) {
+        port->vblank_events.push_back(eq);
+    }
     return ORBIS_OK;
 }
 
@@ -129,8 +140,12 @@ s32 PS4_SYSV_ABI sceVideoOutDeleteVblankEvent(Kernel::OrbisKernelEqueue eq, s32 
     if (equeue == nullptr) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
     }
-    equeue->RemoveEvent(handle, Kernel::OrbisKernelEvent::Filter::VideoOut);
-    port->vblank_events.erase(find(port->vblank_events.begin(), port->vblank_events.end(), eq));
+    std::scoped_lock lock{port->event_mutex};
+    auto it = std::ranges::find(port->vblank_events, eq);
+    if (it == port->vblank_events.end()) return ORBIS_VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
+    equeue->RemoveEvent(static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
+                        Kernel::OrbisKernelEvent::Filter::VideoOut);
+    port->vblank_events.erase(it);
     return ORBIS_OK;
 }
 

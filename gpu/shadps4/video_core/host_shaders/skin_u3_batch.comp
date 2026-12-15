@@ -285,110 +285,142 @@ void main() {
 #else
     const bool rows = a6 == a5 + 12ul && s6 == s5;
 #endif
-    if (!rows && !(job.count > vertex)) {
-        return;
-    }
-    const uint gid = rows ? min(vertex, job.count - 1u) : vertex;
+    if (vertex < job.count) {
+        const uint gid = vertex;
 
 #ifdef SKIN_ANY_LAYOUT
-    const uint i0 = gid * d0;
-    const uint influences = Load(a0, s0, i0);
-    const uint first_offset = Load(a0, s0, i0 + 1u);
-    const uint i1 = gid * d1;
-    const float px = LoadF(a1, s1, i1);
-    const float py = LoadF(a1, s1, i1 + 1u);
-    const float pz = LoadF(a1, s1, i1 + 2u);
-    const uint in2 = gid * d2;
-    float nx, ny, nz;
-    if (f2) {
-        nx = LoadF(a2, s2, in2);
-        ny = LoadF(a2, s2, in2 + 1u);
-        nz = LoadF(a2, s2, in2 + 2u);
-    } else {
-        const vec2 n01 = unpackHalf2x16(Load(a2, s2, in2));
-        const vec2 n23 = unpackHalf2x16(Load(a2, s2, in2 + 1u));
-        nx = n01.x;
-        ny = n01.y;
-        nz = n23.x;
-    }
+        const uint i0 = gid * d0;
+        const uint influences = Load(a0, s0, i0);
+        const uint first_offset = Load(a0, s0, i0 + 1u);
+        const uint i1 = gid * d1;
+        const float px = LoadF(a1, s1, i1);
+        const float py = LoadF(a1, s1, i1 + 1u);
+        const float pz = LoadF(a1, s1, i1 + 2u);
+        const uint in2 = gid * d2;
+        float nx, ny, nz;
+        if (f2) {
+            nx = LoadF(a2, s2, in2);
+            ny = LoadF(a2, s2, in2 + 1u);
+            nz = LoadF(a2, s2, in2 + 2u);
+        } else {
+            const vec2 n01 = unpackHalf2x16(Load(a2, s2, in2));
+            const vec2 n23 = unpackHalf2x16(Load(a2, s2, in2 + 1u));
+            nx = n01.x;
+            ny = n01.y;
+            nz = n23.x;
+        }
 #else
-    const uint i2 = gid * 2u;
-    const uint influences = Load(a0, s0, i2);
-    const uint first_offset = Load(a0, s0, i2 + 1u);
-    const uint i3 = gid * 3u;
-    const float px = LoadF(a1, s1, i3);
-    const float py = LoadF(a1, s1, i3 + 1u);
-    const float pz = LoadF(a1, s1, i3 + 2u);
-    const vec2 n01 = unpackHalf2x16(Load(a2, s2, i2));
-    const vec2 n23 = unpackHalf2x16(Load(a2, s2, i2 + 1u));
-    const float nx = n01.x, ny = n01.y, nz = n23.x;
+        const uint i2 = gid * 2u;
+        const uint influences = Load(a0, s0, i2);
+        const uint first_offset = Load(a0, s0, i2 + 1u);
+        const uint i3 = gid * 3u;
+        const float px = LoadF(a1, s1, i3);
+        const float py = LoadF(a1, s1, i3 + 1u);
+        const float pz = LoadF(a1, s1, i3 + 2u);
+        const vec2 n01 = unpackHalf2x16(Load(a2, s2, i2));
+        const vec2 n23 = unpackHalf2x16(Load(a2, s2, i2 + 1u));
+        const float nx = n01.x, ny = n01.y, nz = n23.x;
 #endif
 
-    // The first influence's matrix: the position it gives is the base the others add to.
-    const uint first = Load(a3, s3, first_offset >> 2u);
-    const uint m0 = (first >> 22u) * 48u;
-    const uint q0 = m0 >> 2u, q1 = (m0 + 16u) >> 2u, q2 = (m0 + 32u) >> 2u;
-    const float b00 = LoadF(a4, s4, q0), b01 = LoadF(a4, s4, q0 + 1u);
-    const float b02 = LoadF(a4, s4, q0 + 2u), b03 = LoadF(a4, s4, q0 + 3u);
-    const float b10 = LoadF(a4, s4, q1), b11 = LoadF(a4, s4, q1 + 1u);
-    const float b12 = LoadF(a4, s4, q1 + 2u), b13 = LoadF(a4, s4, q1 + 3u);
-    const float b20 = LoadF(a4, s4, q2), b21 = LoadF(a4, s4, q2 + 1u);
-    const float b22 = LoadF(a4, s4, q2 + 2u), b23 = LoadF(a4, s4, q2 + 3u);
-    const float p0x = ((b00 * px + b03) + py * b01) + b02 * pz;
-    const float p0y = ((b10 * px + b13) + b11 * py) + pz * b12;
-    const float p0z = ((px * b20 + b23) + py * b21) + b22 * pz;
+        // The first influence's matrix: the position it gives is the base the others add to.
+        const uint first = Load(a3, s3, first_offset >> 2u);
+        const uint m0 = (first >> 22u) * 48u;
+        const uint q0 = m0 >> 2u, q1 = (m0 + 16u) >> 2u, q2 = (m0 + 32u) >> 2u;
+        const float b00 = LoadF(a4, s4, q0), b01 = LoadF(a4, s4, q0 + 1u);
+        const float b02 = LoadF(a4, s4, q0 + 2u), b03 = LoadF(a4, s4, q0 + 3u);
+        const float b10 = LoadF(a4, s4, q1), b11 = LoadF(a4, s4, q1 + 1u);
+        const float b12 = LoadF(a4, s4, q1 + 2u), b13 = LoadF(a4, s4, q1 + 3u);
+        const float b20 = LoadF(a4, s4, q2), b21 = LoadF(a4, s4, q2 + 1u);
+        const float b22 = LoadF(a4, s4, q2 + 2u), b23 = LoadF(a4, s4, q2 + 3u);
+        const float p0x = ((b00 * px + b03) + py * b01) + b02 * pz;
+        const float p0y = ((b10 * px + b13) + b11 * py) + pz * b12;
+        const float p0z = ((px * b20 + b23) + py * b21) + b22 * pz;
 
-    float dpx = 0.0, dpy = 0.0, dpz = 0.0;
-    float anx = 0.0, any_ = 0.0, anz = 0.0;
-    const float weight_scale = uintBitsToFloat(0x34800002u); // 1 / 4194303
-    uint offset = first_offset;
-    for (uint i = 0u; i < influences; ++i) {
-        const uint packed = Load(a3, s3, offset >> 2u);
-        offset += 4u;
-        const uint m = (packed >> 22u) * 48u;
-        const uint r0 = m >> 2u, r1 = (m + 16u) >> 2u, r2 = (m + 32u) >> 2u;
-        const float c00 = LoadF(a4, s4, r0), c01 = LoadF(a4, s4, r0 + 1u);
-        const float c02 = LoadF(a4, s4, r0 + 2u), c03 = LoadF(a4, s4, r0 + 3u);
-        const float c10 = LoadF(a4, s4, r1), c11 = LoadF(a4, s4, r1 + 1u);
-        const float c12 = LoadF(a4, s4, r1 + 2u), c13 = LoadF(a4, s4, r1 + 3u);
-        const float weight = weight_scale * float(packed & 0x3FFFFFu);
-        const float c20 = LoadF(a4, s4, r2), c21 = LoadF(a4, s4, r2 + 1u);
-        const float c22 = LoadF(a4, s4, r2 + 2u), c23 = LoadF(a4, s4, r2 + 3u);
-        const float qx = ((px * c00 + c03) + c01 * py) + pz * c02;
-        const float qy = ((px * c10 + c13) + c11 * py) + pz * c12;
-        const float qz = ((px * c20 + c23) + c21 * py) + pz * c22;
-        const float ex = qx - p0x, ey = qy - p0y, ez = qz - p0z;
-        const float rnx = (ny * c01 + c00 * nx) + nz * c02;
-        const float rny = (ny * c11 + c10 * nx) + nz * c12;
-        const float rnz = (ny * c21 + c20 * nx) + nz * c22;
-        dpx = ex * weight + dpx;
-        dpy = ey * weight + dpy;
-        dpz = ez * weight + dpz;
-        anx = rnx * weight + anx;
-        any_ = rny * weight + any_;
-        anz = rnz * weight + anz;
-    }
+        float dpx = 0.0, dpy = 0.0, dpz = 0.0;
+        float anx = 0.0, any_ = 0.0, anz = 0.0;
+        const float weight_scale = uintBitsToFloat(0x34800002u); // 1 / 4194303
+        uint offset = first_offset;
+        for (uint i = 0u; i < influences; ++i) {
+            const uint packed = Load(a3, s3, offset >> 2u);
+            offset += 4u;
+            const uint m = (packed >> 22u) * 48u;
+            const uint r0 = m >> 2u, r1 = (m + 16u) >> 2u, r2 = (m + 32u) >> 2u;
+            const float c00 = LoadF(a4, s4, r0), c01 = LoadF(a4, s4, r0 + 1u);
+            const float c02 = LoadF(a4, s4, r0 + 2u), c03 = LoadF(a4, s4, r0 + 3u);
+            const float c10 = LoadF(a4, s4, r1), c11 = LoadF(a4, s4, r1 + 1u);
+            const float c12 = LoadF(a4, s4, r1 + 2u), c13 = LoadF(a4, s4, r1 + 3u);
+            const float weight = weight_scale * float(packed & 0x3FFFFFu);
+            const float c20 = LoadF(a4, s4, r2), c21 = LoadF(a4, s4, r2 + 1u);
+            const float c22 = LoadF(a4, s4, r2 + 2u), c23 = LoadF(a4, s4, r2 + 3u);
+            const float qx = ((px * c00 + c03) + c01 * py) + pz * c02;
+            const float qy = ((px * c10 + c13) + c11 * py) + pz * c12;
+            const float qz = ((px * c20 + c23) + c21 * py) + pz * c22;
+            const float ex = qx - p0x, ey = qy - p0y, ez = qz - p0z;
+            const float rnx = (ny * c01 + c00 * nx) + nz * c02;
+            const float rny = (ny * c11 + c10 * nx) + nz * c12;
+            const float rnz = (ny * c21 + c20 * nx) + nz * c22;
+            dpx = ex * weight + dpx;
+            dpy = ey * weight + dpy;
+            dpz = ez * weight + dpz;
+            anx = rnx * weight + anx;
+            any_ = rny * weight + any_;
+            anz = rnz * weight + anz;
+        }
 
-    // Normal: the weighted rotation, normalized.
-    const float len2 = (any_ * any_ + anx * anx) + anz * anz;
-    const float inv = inversesqrt(len2);
-    const float nnx = inv * anx, nny = inv * any_, nnz = inv * anz;
-    const float ox = dpx + p0x, oy = dpy + p0y, oz = dpz + p0z;
+        // Normal: the weighted rotation, normalized.
+        const float len2 = (any_ * any_ + anx * anx) + anz * anz;
+        const float inv = inversesqrt(len2);
+        const float nnx = inv * anx, nny = inv * any_, nnz = inv * anz;
+        const float ox = dpx + p0x, oy = dpy + p0y, oz = dpz + p0z;
 
 #ifdef SKIN_ANY_LAYOUT
-    if (rows) {
-        const uint w = local * row;
-        rows_out[w] = floatBitsToUint(ox);
-        rows_out[w + 1u] = floatBitsToUint(oy);
-        rows_out[w + 2u] = floatBitsToUint(oz);
-        if (f6) {
-            rows_out[w + 3u] = floatBitsToUint(nnx);
-            rows_out[w + 4u] = floatBitsToUint(nny);
-            rows_out[w + 5u] = floatBitsToUint(nnz);
+        if (rows) {
+            const uint w = local * row;
+            rows_out[w] = floatBitsToUint(ox);
+            rows_out[w + 1u] = floatBitsToUint(oy);
+            rows_out[w + 2u] = floatBitsToUint(oz);
+            if (f6) {
+                rows_out[w + 3u] = floatBitsToUint(nnx);
+                rows_out[w + 4u] = floatBitsToUint(nny);
+                rows_out[w + 5u] = floatBitsToUint(nnz);
+            } else {
+                rows_out[w + 3u] = packHalf2x16(vec2(nnx, nny));
+                rows_out[w + 4u] = packHalf2x16(vec2(nnz, 0.0));
+            }
         } else {
+            const uint o5 = gid * d5, o6 = gid * d6;
+            Store(a5, s5, o5, floatBitsToUint(ox));
+            Store(a5, s5, o5 + 1u, floatBitsToUint(oy));
+            Store(a5, s5, o5 + 2u, floatBitsToUint(oz));
+            if (f6) {
+                Store(a6, s6, o6, floatBitsToUint(nnx));
+                Store(a6, s6, o6 + 1u, floatBitsToUint(nny));
+                Store(a6, s6, o6 + 2u, floatBitsToUint(nnz));
+            } else {
+                Store(a6, s6, o6, packHalf2x16(vec2(nnx, nny)));
+                Store(a6, s6, o6 + 1u, packHalf2x16(vec2(nnz, 0.0)));
+            }
+        }
+#else
+        const uint o = gid * 5u;
+        if (rows) {
+            const uint w = local * 5u;
+            rows_out[w] = floatBitsToUint(ox);
+            rows_out[w + 1u] = floatBitsToUint(oy);
+            rows_out[w + 2u] = floatBitsToUint(oz);
             rows_out[w + 3u] = packHalf2x16(vec2(nnx, nny));
             rows_out[w + 4u] = packHalf2x16(vec2(nnz, 0.0));
+        } else {
+            Store(a5, s5, o, floatBitsToUint(ox));
+            Store(a5, s5, o + 1u, floatBitsToUint(oy));
+            Store(a5, s5, o + 2u, floatBitsToUint(oz));
+            Store(a6, s6, o, packHalf2x16(vec2(nnx, nny)));
+            Store(a6, s6, o + 1u, packHalf2x16(vec2(nnz, 0.0)));
         }
+#endif
+    }
+    if (rows) {
+#ifdef SKIN_ANY_LAYOUT
         memoryBarrierShared();
         barrier();
         const uint first_dword = (group - job.first_group) * (64u * row);
@@ -399,29 +431,7 @@ void main() {
                 Dword(a5 + uint64_t(first_dword + i) * 4ul).value = rows_out[i];
             }
         }
-        return;
-    }
-    const uint o5 = gid * d5, o6 = gid * d6;
-    Store(a5, s5, o5, floatBitsToUint(ox));
-    Store(a5, s5, o5 + 1u, floatBitsToUint(oy));
-    Store(a5, s5, o5 + 2u, floatBitsToUint(oz));
-    if (f6) {
-        Store(a6, s6, o6, floatBitsToUint(nnx));
-        Store(a6, s6, o6 + 1u, floatBitsToUint(nny));
-        Store(a6, s6, o6 + 2u, floatBitsToUint(nnz));
-    } else {
-        Store(a6, s6, o6, packHalf2x16(vec2(nnx, nny)));
-        Store(a6, s6, o6 + 1u, packHalf2x16(vec2(nnz, 0.0)));
-    }
 #else
-    const uint o = gid * 5u;
-    if (rows) {
-        const uint w = local * 5u;
-        rows_out[w] = floatBitsToUint(ox);
-        rows_out[w + 1u] = floatBitsToUint(oy);
-        rows_out[w + 2u] = floatBitsToUint(oz);
-        rows_out[w + 3u] = packHalf2x16(vec2(nnx, nny));
-        rows_out[w + 4u] = packHalf2x16(vec2(nnz, 0.0));
         memoryBarrierShared();
         barrier();
         const uint first_dword = (group - job.first_group) * (64u * 5u);
@@ -432,12 +442,6 @@ void main() {
                 Dword(a5 + uint64_t(first_dword + i) * 4ul).value = rows_out[i];
             }
         }
-        return;
-    }
-    Store(a5, s5, o, floatBitsToUint(ox));
-    Store(a5, s5, o + 1u, floatBitsToUint(oy));
-    Store(a5, s5, o + 2u, floatBitsToUint(oz));
-    Store(a6, s6, o, packHalf2x16(vec2(nnx, nny)));
-    Store(a6, s6, o + 1u, packHalf2x16(vec2(nnz, 0.0)));
 #endif
+    }
 }

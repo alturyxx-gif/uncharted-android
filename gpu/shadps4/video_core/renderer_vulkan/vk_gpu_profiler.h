@@ -78,14 +78,14 @@ public:
     }
 
     /// At the display pass: closes the frame's last segment, reads an old frame's results.
-    void BeginFrame();
+    void BeginFrame(u64 id = 0);
 
 private:
     GpuProfiler(const Instance& instance, Scheduler& scheduler);
     void WriteTimestamp(u64 key);
     /// g2-arm64: on the thread recording the command buffer, in stream order.
     void Stamp(vk::CommandBuffer cmdbuf, u64 key);
-    void NextSlice(vk::CommandBuffer cmdbuf, u64 label);
+    void NextSlice(vk::CommandBuffer cmdbuf, u64 label, u64 id);
     void CloseStatistics(vk::CommandBuffer cmdbuf);
     void Collect(u32 slice);
     void Print();
@@ -105,6 +105,8 @@ private:
     bool by_shader = false;
     double period_ns = 1.0;
     u32 slice = 0;
+    std::array<u64, NumSlices> guest_ids{};
+    std::array<bool, NumSlices> truncated{};
     std::array<std::vector<u64>, NumSlices> keys; ///< label of each timestamp but the last
     std::array<u32, NumSlices> used{};
     std::array<bool, NumSlices> pending{};

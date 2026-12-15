@@ -51,6 +51,12 @@ struct VideoOutPort {
     SceVideoOutVblankStatus vblank_status;
     std::vector<Kernel::OrbisKernelEqueue> flip_events;
     std::vector<Kernel::OrbisKernelEqueue> vblank_events;
+    std::mutex event_mutex;
+    using Events = std::vector<Kernel::OrbisKernelEqueue>;
+    void SnapshotEvents(Events& out, const Events& events) {
+        std::scoped_lock lock{event_mutex};
+        out = events;
+    }
     std::mutex vo_mutex;
     std::mutex port_mutex;
     std::condition_variable vo_cv;

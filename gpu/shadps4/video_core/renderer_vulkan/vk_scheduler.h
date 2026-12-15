@@ -146,6 +146,7 @@ struct DynamicState {
         bool feedback_loop_enabled : 1;
     } dirty_state{};
 
+    bool vertex_layout_valid = false;
     Viewports viewports{};
     Scissors scissors{};
 
@@ -379,6 +380,7 @@ struct DynamicState {
     /// Invalidates all dynamic state to be flushed into the next command buffer.
     void Invalidate() {
         // bbport: named flags only; padding bits set by a memset made AnyDirty() always true.
+        vertex_layout_valid = false;
         dirty_state.viewports = true;
         dirty_state.scissors = true;
         dirty_state.depth_test_enabled = true;
@@ -933,6 +935,7 @@ public:
     void DescribeStall() const;
 
     /// Whether a render pass with exactly this state is open.
+    [[nodiscard]] bool IsRendering() const { return is_rendering; }
     [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {
         return is_rendering && render_state == state;
     }
@@ -944,6 +947,8 @@ public:
 
     /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
     static inline std::atomic<u64> direct_recordings{0};
+
+    void NoteHostReadback() { host_readback = true; }
 
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {
@@ -998,7 +1003,7 @@ private:
 
     /// g2-arm64: a submission deferred to the recording thread (BB_DEFERRED_SUBMIT), run there
     /// after the commands recorded before it.
-    void SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value);
+    void SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value, bool readback);
 
     [[nodiscard]] bool DeferredSubmitsPending() const noexcept {
         return deferred_submits_done.load(std::memory_order_acquire) < deferred_submits_issued;
@@ -1014,6 +1019,7 @@ private:
     SubmitFunc on_submit{};
     std::function<bool()> queue_work_pending{}; // g2-arm64
     vk::CommandBuffer current_cmdbuf;
+    bool host_readback = false;
     std::condition_variable_any event_cv;
     struct PendingOp {
         Common::UniqueFunction<void> callback;
@@ -1029,6 +1035,11 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    // Profiling (detailed, deep): the state of the pass that ended last and the code that ended
+    // it, to count passes resumed on the same attachments right after an interruption.
+    RenderState last_ended_state{};
+    bool have_last_ended = false;
+    void* last_end_caller = nullptr;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;

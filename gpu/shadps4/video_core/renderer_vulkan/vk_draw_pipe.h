@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "bb_profile.h"
 #include <cstdlib>
 #include "bbport_threads.h"
 
@@ -109,6 +110,7 @@ public:
             return;
         }
         drain_requested.store(true, std::memory_order_seq_cst);
+        const auto drain_ns = bbp_detail ? bbp_now() : 0;
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
@@ -150,6 +152,7 @@ public:
             }
         }
         drain_requested.store(false, std::memory_order_relaxed);
+        BBP_ADD(pipe_drain_ns, bbp_now() - drain_ns);
         const u64 waited = bb_rdtsc() - start;
         drain_cycles += waited;
         cycles_by_reason[slot] += waited;
@@ -267,10 +270,14 @@ private:
                 WakeDrain();
                 continue;
             }
-            const u64 start = bb_rdtsc();
+            static const bool stats = std::getenv("BB_FRAME_STATS") != nullptr;
+            const auto packet_ns = bbp_detail ? bbp_now() : 0;
+            const u64 start = stats ? bb_rdtsc() : 0;
             BbStageTax::Pay(BbStageTax::StageB()); // g2-arm64 diagnosis (bbport_tsc.h)
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            busy_cycles.fetch_add(bb_rdtsc() - start, std::memory_order_relaxed);
+            BBP_ADD(pipe_busy_ns, bbp_now() - packet_ns);
+            BBP_ADD(pipe_packets, 1);
+            if (stats) busy_cycles.fetch_add(bb_rdtsc() - start, std::memory_order_relaxed);
             at += header->size;
             packets_run.store(packets_run.load(std::memory_order_relaxed) + 1,
                               std::memory_order_relaxed);

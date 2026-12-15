@@ -1,10 +1,15 @@
 package dev.unchartedg2.game;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.graphics.Rect;
+import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.os.Process;
 import android.system.Os;
 import android.view.WindowInsets;
@@ -18,6 +23,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import org.json.JSONObject;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.libsdl.app.SDLActivity;
@@ -177,11 +184,13 @@ public class GameActivity extends SDLActivity {
                     else if (eq > 0) Os.setenv(line.substring(0, eq), line.substring(eq + 1), true);
                 }
             }
+            setupProfiler(d, game);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
         rotateLogs(d);
         super.onCreate(savedInstanceState);
+        startProfilerTelemetry();
         // The middle of the right edge, where the swipe that opens the panel starts, is kept from
         // the system's back gesture (Android allows at most 200 dp of an edge).
         getWindow().getDecorView().addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
@@ -217,6 +226,228 @@ public class GameActivity extends SDLActivity {
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    // ---- The performance profiler (docs/profiling.md) ----
+
+    static native int nativeProfileMode();
+    static native void nativeProfileDevice(String json, float temp, float watts, int thermal);
+    static native void nativeProfileOverlay(int level);
+
+    /** Captures kept: the newest 40, at most 2 GiB together (the oldest go first). */
+    private static final int PROFILE_KEEP = 40;
+    private static final long PROFILE_KEEP_BYTES = 2L << 30;
+
+    /** BB_PROFILE (from env.txt, written by the launcher) names this run's capture before the native
+     *  libraries load: files/profiles/<time>-<game>-<mode>.jsonl, with the run's metadata in
+     *  BB_PROFILE_META and the switches each mode needs. A process per game run (U2 and U3 restart
+     *  it), so a capture per run. */
+    private void setupProfiler(String d, String game) {
+        int mode;
+        try {
+            String m = Os.getenv("BB_PROFILE");
+            mode = m == null ? 0 : Integer.parseInt(m.trim());
+        } catch (NumberFormatException e) {
+            mode = 0;
+        }
+        if (mode <= 0 || mode > 4) return;
+        File dir = new File(d, "profiles");
+        dir.mkdirs();
+        pruneProfiles(dir);
+        String[] modes = {"off", "light", "detailed", "deep", "benchmark"};
+        String g = game != null ? game : "u1";
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date());
+        String name = stamp + "-" + g + "-" + modes[mode] + ".jsonl";
+        for (int i = 2; new File(dir, name).exists(); i++)
+            name = stamp + "-" + g + "-" + modes[mode] + "-" + i + ".jsonl";
+        File capture = new File(dir, name);
+        try {
+            if (Os.getenv("BB_PROFILE_PATH") == null) Os.setenv("BB_PROFILE_PATH", capture.getAbsolutePath(), true);
+            Os.setenv("BB_PROFILE_CONTROL", new File(dir, "control").getAbsolutePath(), true);
+            // GPU timestamps: per pass (detailed) or per pixel shader run (deep); the user's own
+            // BB_GPU_PROFILE stays. BB_FRAME_STATS is left alone: it resets some counters every 5 s
+            // (the capture's meta says when it is on).
+            if (mode == 2) Os.setenv("BB_GPU_PROFILE", "1", false);
+            if (mode == 3) Os.setenv("BB_GPU_PROFILE", "2", false);
+            Os.setenv("BB_PROFILE_META", profileMeta(d, g, mode, name).toString(), true);
+            try (FileWriter w = new FileWriter(new File(dir, "latest.txt"))) {
+                w.write(name + "\n");
+            }
+        } catch (Exception e) {
+            android.util.Log.w("bbprofile", "profiler setup failed", e);
+        }
+    }
+
+    private static void pruneProfiles(File dir) {
+        File[] list = dir.listFiles((x, n) -> n.endsWith(".jsonl"));
+        if (list == null) return;
+        java.util.Arrays.sort(list, (a, b) -> b.getName().compareTo(a.getName())); // newest first
+        long bytes = 0;
+        for (int i = 0; i < list.length; i++) {
+            bytes += list[i].length();
+            if (i >= PROFILE_KEEP - 1 || bytes > PROFILE_KEEP_BYTES) list[i].delete();
+        }
+    }
+
+    private JSONObject profileMeta(String d, String game, int mode, String name) throws Exception {
+        JSONObject m = new JSONObject();
+        m.put("capture", name);
+        m.put("game", game);
+        m.put("executable", bootArgs.isEmpty() ? "" : new File(bootArgs.get(0)).getName());
+        m.put("guest_argv", String.join(" ", lines(new File(d, "guest-argv.txt"), false)));
+        m.put("profile_mode", mode);
+        m.put("app_id", getPackageName());
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            m.put("app_version", pi.versionName);
+            m.put("app_version_code", pi.getLongVersionCode());
+        } catch (Exception e) {
+            m.put("app_version", "unknown");
+        }
+        // The build's source revision and compiler flags (build_all.sh writes assets/build.txt).
+        try (java.io.InputStream in = getAssets().open("build.txt")) {
+            byte[] b = in.readAllBytes();
+            for (String line : new String(b, "UTF-8").split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq > 0) m.put("build_" + line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+            }
+        } catch (Exception e) {
+            m.put("build_revision", "unknown");
+        }
+        m.put("device_manufacturer", Build.MANUFACTURER);
+        m.put("device_model", Build.MODEL);
+        m.put("device", Build.DEVICE);
+        if (Build.VERSION.SDK_INT >= 31) m.put("soc", Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL);
+        m.put("android_release", Build.VERSION.RELEASE);
+        m.put("android_sdk", Build.VERSION.SDK_INT);
+        m.put("page_size", Os.sysconf(android.system.OsConstants._SC_PAGESIZE));
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        m.put("display_pixels", Math.max(dm.widthPixels, dm.heightPixels) + "x" + Math.min(dm.widthPixels, dm.heightPixels));
+        m.put("display_refresh_hz", getWindowManager().getDefaultDisplay().getRefreshRate());
+        // Render resolution: the byte patches' size (args: --patches .../u3-1280x720.bin).
+        for (int i = 0; i + 1 < bootArgs.size(); i++)
+            if (bootArgs.get(i).equals("--patches")) {
+                java.util.regex.Matcher r = java.util.regex.Pattern.compile("(\\d+x\\d+)").matcher(bootArgs.get(i + 1));
+                if (r.find()) m.put("render_resolution", r.group(1));
+            }
+        // The game's settings (bbport.ini: FPS cap, upscaler, ...) and every BB_ switch of this run.
+        JSONObject ini = new JSONObject();
+        for (String line : lines(new File(d, "bbport.ini"), true)) {
+            int eq = line.indexOf('=');
+            if (eq > 0) ini.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+        }
+        m.put("settings", ini);
+        JSONObject env = new JSONObject();
+        for (Map.Entry<String, String> e : System.getenv().entrySet()) {
+            String k = e.getKey();
+            if ((k.startsWith("BB_") || k.startsWith("TU_") || k.startsWith("MESA_") || k.startsWith("FEX_"))
+                    && !k.equals("BB_PROFILE_META"))
+                env.put(k, e.getValue());
+        }
+        // System.getenv() is the JVM's copy from process start: Os.getenv for the ones set here.
+        for (String k : new String[] {"BB_PROFILE", "BB_PROFILE_OVERLAY", "BB_GPU_PROFILE", "BB_FRAME_STATS",
+                                      "BB_VK_DRIVER", "BB_VBLANK_HZ", "BB_PROFILE_START_PAUSED"}) {
+            String v = Os.getenv(k);
+            if (v != null) env.put(k, v);
+        }
+        for (String line : lines(new File(d, "env.txt"), true)) {
+            int eq = line.indexOf('=');
+            if (eq > 0 && !env.has(line.substring(0, eq))) env.put(line.substring(0, eq), line.substring(eq + 1));
+        }
+        for (String line : lines(new File(d, "env-" + game + ".txt"), true)) {
+            int eq = line.indexOf('=');
+            if (eq > 0) env.put(line.substring(0, eq), line.substring(eq + 1));
+        }
+        m.put("env", env);
+        m.put("frame_stats_resets_counters", "1".equals(Os.getenv("BB_FRAME_STATS")));
+        m.put("start_wall_ms", System.currentTimeMillis());
+        return m;
+    }
+
+    /** Device telemetry Android gives only through its APIs, once a second on a thread of its own
+     *  (low priority, outside the game's threads): battery current, voltage, temperature, charge
+     *  and charging state, the thermal status and headroom. The discharge power is the battery's
+     *  (screen, radios, the whole phone), not the SoC's, and none while charging. */
+    private void startProfilerTelemetry() {
+        int mode;
+        try {
+            mode = nativeProfileMode();
+        } catch (UnsatisfiedLinkError e) {
+            return;
+        }
+        if (mode <= 0) return;
+        Thread t = new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+            BatteryManager bm = (BatteryManager) getSystemService(Context.BATTERY_SERVICE);
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            int n = 0;
+            while (!isFinishing() && !isDestroyed()) {
+                try {
+                    JSONObject j = new JSONObject();
+                    j.put("src", "app");
+                    float temp = -1000, watts = -1;
+                    Intent b = registerReceiver(null, filter);
+                    int plugged = 0;
+                    if (b != null) {
+                        int t10 = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE);
+                        int mv = b.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1);
+                        plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                        int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                        int scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                        int status = b.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                        if (t10 != Integer.MIN_VALUE) {
+                            temp = t10 / 10.0f;
+                            j.put("battery_c", temp);
+                        }
+                        if (mv > 0) j.put("voltage_mv", mv);
+                        j.put("plugged", plugged);
+                        j.put("charging", status == BatteryManager.BATTERY_STATUS_CHARGING);
+                        if (level >= 0 && scale > 0) j.put("level_pct", 100.0 * level / scale);
+                        long raw = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) : Long.MIN_VALUE;
+                        if (raw != Long.MIN_VALUE && raw != 0) {
+                            // Microamperes by the API; some devices report milliamperes (a value
+                            // under 10 mA while a game runs is not plausible in microamperes).
+                            boolean ma = Math.abs(raw) < 10000;
+                            double amps = ma ? raw / 1e3 : raw / 1e6;
+                            j.put("current_raw", raw);
+                            j.put("current_unit", ma ? "mA(assumed)" : "uA");
+                            j.put("current_a", amps);
+                            if (plugged == 0 && mv > 0) {
+                                watts = (float) (Math.abs(amps) * mv / 1000.0);
+                                j.put("discharge_w", watts);
+                            }
+                        }
+                        long counter = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) : Long.MIN_VALUE;
+                        if (counter != Long.MIN_VALUE && counter > 0) j.put("charge_counter_uah", counter);
+                    }
+                    int thermal = -1;
+                    if (pm != null) {
+                        thermal = pm.getCurrentThermalStatus();
+                        j.put("thermal_status", thermal);
+                        if (n % 2 == 0) { // Android limits how often the headroom may be asked
+                            float headroom = pm.getThermalHeadroom(0);
+                            if (!Float.isNaN(headroom)) j.put("thermal_headroom", headroom);
+                        }
+                    }
+                    nativeProfileDevice(j.toString(), temp, watts, thermal);
+                    n++;
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    return;
+                } catch (Exception e) {
+                    android.util.Log.w("bbprofile", "telemetry", e);
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException ie) {
+                        return;
+                    }
+                }
+            }
+        }, "bb-telemetry");
+        t.setDaemon(true);
+        t.start();
     }
 
     @Override

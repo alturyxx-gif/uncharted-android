@@ -10,6 +10,7 @@
 // Host -> guest: ExecuteThread up to a hlt (outermost call on a host thread) or HandleCallback
 // (a nested call from inside a host function).
 #include "guest_cpu.h"
+#include "gpu/shim/bb_profile.h"
 extern "C" {
 void runtime_report(void);
 int runtime_fiber_describe(char* out, size_t size, uint64_t rsp);
@@ -98,10 +99,11 @@ struct HostFunction {
   const char* name;
   GuestAbi abi;
   uintptr_t veneer;
+  MutexCall mutex_call;
 };
 
 std::mutex g_functions_mutex;
-std::vector<HostFunction> g_functions; // id = index
+
 std::atomic<uintptr_t> g_veneer_begin {0}, g_veneer_end {0};
 uint8_t* g_chunk = nullptr;
 size_t g_chunk_used = kChunk;
@@ -109,6 +111,45 @@ size_t g_chunk_used = kChunk;
 // One mapping for every veneer page so a range check finds them (MAP_NORESERVE: 64 MiB of address
 // space, pages are touched as veneers are written).
 constexpr size_t kVeneerSpace = 64ull << 20;
+// Only the registrar allocates blocks. Published entries never move or change.
+constexpr size_t kBlockSize = 1024;
+HostFunction* g_blocks[kVeneerSpace / kVeneerSize / kBlockSize]{};
+std::atomic<uint32_t> g_published{0};
+const HostFunction& HostEntry(uint32_t id) {
+  return g_blocks[id / kBlockSize][id % kBlockSize];
+}
+
+// Profiling, deep mode (docs/profiling.md): the sampled host calls (one in 64 per thread) by
+// function. The writer thread reports the most expensive once a second (HleReport).
+struct HleProf {
+  std::atomic<uint64_t> samples {0}, ns {0}, max_ns {0};
+};
+constexpr uint32_t kHleProf = 16384;
+HleProf g_hle_prof[kHleProf];
+void HleReport(void* file, uint64_t now) {
+  FILE* f = static_cast<FILE*>(file);
+  struct Top { uint64_t ns, samples, max_ns; uint32_t id; };
+  std::vector<Top> top;
+  const uint32_t n = std::min(g_published.load(std::memory_order_acquire), kHleProf);
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint64_t samples = g_hle_prof[i].samples.load(std::memory_order_relaxed);
+    if (samples) top.push_back({g_hle_prof[i].ns.load(std::memory_order_relaxed), samples,
+                                g_hle_prof[i].max_ns.load(std::memory_order_relaxed), i});
+  }
+  if (top.empty()) return;
+  const size_t keep = std::min<size_t>(top.size(), 40);
+  std::partial_sort(top.begin(), top.begin() + keep, top.end(), [](const Top& a, const Top& b) { return a.ns > b.ns; });
+  std::fprintf(f, "{\"type\":\"hle\",\"ns\":%llu,\"sample_every\":64,\"top\":[", (unsigned long long)now);
+  for (size_t i = 0; i < keep; ++i) {
+    const char* name = HostEntry(top[i].id).name;
+    std::fprintf(f, "%s{\"name\":\"", i ? "," : "");
+    for (const char* p = name ? name : "?"; *p; ++p)
+      std::fputc(*p == '"' || *p == '\\' || *p < 32 ? '?' : *p, f);
+    std::fprintf(f, "\",\"samples\":%llu,\"ns\":%llu,\"max_ns\":%llu}", (unsigned long long)top[i].samples,
+                 (unsigned long long)top[i].ns, (unsigned long long)top[i].max_ns);
+  }
+  std::fputs("]}\n", f);
+}
 uint8_t* g_veneer_space = nullptr;
 size_t g_veneer_space_used = 0;
 
@@ -204,6 +245,7 @@ struct HostThread {
   int depth = 0;                                // guest code running below this host frame
   FEXCore::Core::CpuStateFrame* hle_frame = nullptr; // inside a host function the guest called
   uint32_t hle_id = 0;
+  uintptr_t hle_veneer = 0;
   bool hle_replaced = false;                    // guest_context_set during that call
   uint32_t tid = 0;                             // gettid(), for the host function trace
 };
@@ -390,9 +432,12 @@ std::atomic<uint64_t> g_jit_blocks {0}, g_jit_outside {0}, g_jit_ns {0}, g_jit_m
 std::atomic<uint64_t> g_cache_pages {0}; // code cache pages finalized (their first use)
 std::atomic<uint64_t> g_cache_page_ns {0}; // and the time the faulting threads spent on that
 std::atomic<uint64_t> g_cache_page_faults {0}; // in that many faults
+std::atomic<uint64_t> g_prof_cache_faults {0}, g_prof_cache_fault_ns {0}; // never reset: the profiler's
 size_t g_cache_chunk = 16;                 // pages finalized at a fault, at most (BB_FEX_CACHE_CHUNK)
 
 void NoteCompile(uint64_t ns, bool in_image) {
+  BBP_ADD(jit_blocks, 1);
+  BBP_ADD(jit_ns, ns);
   g_jit_blocks.fetch_add(1, std::memory_order_relaxed);
   if (!in_image) g_jit_outside.fetch_add(1, std::memory_order_relaxed);
   g_jit_ns.fetch_add(ns, std::memory_order_relaxed);
@@ -406,6 +451,13 @@ void NoteCompile(uint64_t ns, bool in_image) {
     if (t_jit_slot < kJitThreads) pthread_getname_np(pthread_self(), g_jit_threads[t_jit_slot].name, sizeof(g_jit_threads[0].name));
   }
   if (t_jit_slot < kJitThreads) g_jit_threads[t_jit_slot].ns.fetch_add(ns, std::memory_order_relaxed);
+}
+
+// Profiling (detailed, deep): the code cache faults counted in the signal handler above, once a second.
+void FexReport(void* file, uint64_t now) {
+  std::fprintf(static_cast<FILE*>(file), "{\"type\":\"fex\",\"ns\":%llu,\"cache_faults\":%llu,\"cache_fault_ns\":%llu}\n",
+               (unsigned long long)now, (unsigned long long)g_prof_cache_faults.load(std::memory_order_relaxed),
+               (unsigned long long)g_prof_cache_fault_ns.load(std::memory_order_relaxed));
 }
 
 // FEX's code map writer stays closed: it is set only so that FEX looks up each compiled block's
@@ -434,16 +486,14 @@ public:
   uint64_t HandleSyscall(FEXCore::Core::CpuStateFrame* frame, FEXCore::HLE::SyscallArguments*) override {
     auto& st = frame->State;
     const uint32_t id = static_cast<uint32_t>(st.gregs[REG_RAX]);
-    HostFunction f;
-    {
-      std::scoped_lock lock {g_functions_mutex};
-      if (id >= g_functions.size()) Fatal("syscall outside a veneer (guest executed a raw syscall)");
-      f = g_functions[id];
-    }
+    if (id >= g_published.load(std::memory_order_acquire)) Fatal("invalid veneer id");
+    const auto& f = HostEntry(id);
     uint64_t x[8], d[8], out[4], stack[8];
     const uint64_t rsp = st.gregs[REG_RSP]; // [rsp] = return address of the veneer call
     // Integer arguments 9..16 are read too (the guest caller's frame is above rsp).
-    if (f.abi == GUEST_ABI_MS) {
+    if (f.mutex_call) {
+      x[0] = st.gregs[REG_RDI]; x[1] = st.gregs[REG_RSI]; x[2] = st.gregs[REG_RDX];
+    } else if (f.abi == GUEST_ABI_MS) {
       x[0] = st.gregs[REG_R10]; x[1] = st.gregs[REG_RDX]; x[2] = st.gregs[REG_R8]; x[3] = st.gregs[REG_R9];
       std::memcpy(&x[4], reinterpret_cast<const void*>(rsp + 8 + 32), 4 * sizeof(uint64_t));
       std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 32 + 32), sizeof(stack));
@@ -453,11 +503,15 @@ public:
       std::memcpy(&x[6], reinterpret_cast<const void*>(rsp + 8), 2 * sizeof(uint64_t));
       std::memcpy(stack, reinterpret_cast<const void*>(rsp + 8 + 16), sizeof(stack));
     }
-    for (int i = 0; i < 8; ++i) d[i] = st.xmm.sse.data[i][0];
+    if (!f.mutex_call) {
+      for (int i = 0; i < 8; ++i) d[i] = st.xmm.sse.data[i][0];
+    }
 
     HostThread& t = t_host;
     auto* const saved_frame = t.hle_frame;
     const uint32_t saved_id = t.hle_id;
+    const uintptr_t saved_veneer = t.hle_veneer;
+    t.hle_veneer = f.veneer;
     const bool saved_replaced = t.hle_replaced;
     t.hle_frame = frame; t.hle_id = id; t.hle_replaced = false;
     const bool trace = g_hle_on.load(std::memory_order_relaxed);
@@ -468,7 +522,26 @@ public:
     }
     const double slow_ms = HleSlowMs();
     const uint64_t slow_enter = slow_ms > 0.0 ? MonotonicNs() : 0;
-    bb_call_host(f.fn, x, d, out, stack);
+    BBP_ADD(hle_calls, 1);
+    const uint64_t prof_enter = bbp_sample64() ? bbp_now() : 0;
+    if (f.mutex_call) {
+      out[0] = static_cast<uint32_t>(f.mutex_call(reinterpret_cast<void*>(x[0])));
+    } else {
+      bb_call_host(f.fn, x, d, out, stack);
+    }
+    if (prof_enter) {
+      const uint64_t ns = bbp_now() - prof_enter;
+      BBP_ADD(hle_samples, 1);
+      BBP_ADD(hle_sample_ns, ns);
+      if (bbp_deep && id < kHleProf) {
+        auto& p = g_hle_prof[id];
+        p.samples.fetch_add(1, std::memory_order_relaxed);
+        p.ns.fetch_add(ns, std::memory_order_relaxed);
+        uint64_t longest = p.max_ns.load(std::memory_order_relaxed);
+        while (ns > longest && !p.max_ns.compare_exchange_weak(longest, ns, std::memory_order_relaxed)) {
+        }
+      }
+    }
     if (slow_ms > 0.0) {
       static const uint64_t t0 = slow_enter;
       const uint64_t leave = MonotonicNs();
@@ -495,9 +568,14 @@ public:
         g_hle[i % kHleMaxRecords] = {id, t.tid, caller, {x[0], x[1], x[2]}, enter, MonotonicNs(), out[0]};
     }
     const bool replaced = t.hle_replaced;
+    t.hle_veneer = saved_veneer;
     t.hle_frame = saved_frame; t.hle_id = saved_id; t.hle_replaced = saved_replaced;
     if (replaced) return st.gregs[REG_RAX]; // guest_context_set wrote the whole state
 
+    if (f.mutex_call) {
+      st.gregs[REG_RAX] = out[0];
+      return out[0];
+    }
     st.gregs[REG_RDX] = out[1];
     st.xmm.sse.data[0][0] = out[2];
     st.xmm.sse.data[1][0] = out[3];
@@ -512,7 +590,7 @@ public:
   // g2-arm64: the game image is FEX's one executable "file" (its code map and code cache,
   // guest_cpu_code_cache); the JIT stats time each compile up to the lookup at its end.
   void PreCompile() override {
-    if (g_jit_stats && !t_cache_generator) t_compile_start = MonotonicNs();
+    if ((g_jit_stats || bbp_detail) && !t_cache_generator) t_compile_start = MonotonicNs();
   }
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*,
                                                                                 uint64_t address) override {
@@ -1250,7 +1328,7 @@ std::vector<ProfEntry> ProfGroup(const ProfSample* begin, const ProfSample* end,
 
 void ProfPrint(const char* indent, const ProfEntry& e, double percent, bool bytes) {
   if (e.kind == 1) {
-    const char* name = e.key < g_functions.size() ? g_functions[e.key].name : nullptr;
+    const char* name = e.key < g_published.load(std::memory_order_acquire) ? HostEntry(e.key).name : nullptr;
     std::printf("%s%5.1f%%  host function %s from %#llx", indent, percent, name ? name : "?",
                 (unsigned long long)e.caller);
     if (e.caller2) std::printf(" (above it %#llx)", (unsigned long long)e.caller2);
@@ -1375,8 +1453,8 @@ bool HleTraceWrite(const std::string& file, size_t calls) {
   }
   if (FILE* names = std::fopen((file + ".names").c_str(), "w")) {
     std::scoped_lock lock {g_functions_mutex};
-    for (size_t i = 0; i < g_functions.size(); ++i)
-      std::fprintf(names, "%zu %s\n", i, g_functions[i].name ? g_functions[i].name : "?");
+    for (size_t i = 0; i < g_published.load(std::memory_order_acquire); ++i)
+      std::fprintf(names, "%zu %s\n", i, HostEntry(i).name ? HostEntry(i).name : "?");
     std::fclose(names);
   }
   if (FILE* threads = std::fopen((file + ".threads").c_str(), "w")) {
@@ -1601,6 +1679,8 @@ void guest_cpu_code_cache(const char* image_path, const void* image, uint64_t si
     std::thread(CodeCacheThread, std::move(at)).detach();
   }
   if (g_jit_stats) std::thread(JitStatsThread).detach();
+  if (bbp_detail) bbp_add_reporter(FexReport);
+  if (bbp_deep) bbp_add_reporter(HleReport);
   if (double seconds = 0; g_image.on && CacheTest("crash", &seconds)) {
     std::printf("FEX code cache: BB_FEX_CACHE_TEST=crash, a fatal signal in %.0f s\n", seconds);
     std::thread([seconds] {
@@ -1645,11 +1725,16 @@ void guest_cpu_code_cache_crashed(int sig, void* context) {
 uintptr_t guest_host_function(const void* fn, const char* name, GuestAbi abi) {
   if (!fn) return 0;
   std::scoped_lock lock {g_functions_mutex};
-  for (const auto& f : g_functions)
+  const uint32_t id = g_published.load(std::memory_order_relaxed);
+  for (uint32_t i = 0; i < id; ++i) {
+    const auto& f = HostEntry(i);
     if (f.fn == fn && f.abi == abi) return f.veneer;
-  const uint32_t id = static_cast<uint32_t>(g_functions.size());
+  }
   const uintptr_t veneer = AllocateVeneer(id);
-  g_functions.push_back({fn, name, abi, veneer});
+  if (id % kBlockSize == 0) g_blocks[id / kBlockSize] = new HostFunction[kBlockSize];
+  g_blocks[id / kBlockSize][id % kBlockSize] =
+      {fn, name, abi, veneer, abi == GUEST_ABI_MS ? nullptr : runtime_mutex_fast_call(fn)};
+  g_published.store(id + 1, std::memory_order_release);
   return veneer;
 }
 
@@ -1784,6 +1869,9 @@ int guest_cpu_signal(int sig, void* info_, void* context_) {
       }
       g_cache_page_ns.fetch_add(MonotonicNs() - t0, std::memory_order_relaxed);
       g_cache_page_faults.fetch_add(1, std::memory_order_relaxed);
+      // Profiling: plain atomics, a signal handler (FexReport writes them).
+      g_prof_cache_faults.fetch_add(1, std::memory_order_relaxed);
+      g_prof_cache_fault_ns.fetch_add(MonotonicNs() - t0, std::memory_order_relaxed);
       return 1;
     }
   }
@@ -1822,7 +1910,7 @@ int guest_context_get(GuestContext* out) {
   if (!t.hle_frame) return 0;
   const auto& st = t.hle_frame->State;
   std::memcpy(out->gpr, st.gregs, sizeof(out->gpr));
-  out->rip = g_functions[t.hle_id].veneer + kVeneerRetOffset; // resumes at the veneer's ret
+  out->rip = t.hle_veneer + kVeneerRetOffset; // resumes at the veneer's ret
   out->mxcsr = st.mxcsr;
   out->fcw = st.FCW;
   return 1;
@@ -1837,7 +1925,6 @@ int guest_context_set(const GuestContext* in) {
   // gets its rip pushed, so that ret jumps there with rsp as requested.
   uint64_t veneer_ret = 0;
   {
-    std::scoped_lock lock {g_functions_mutex};
     const uint64_t r = in->rip;
     if (r >= g_veneer_begin && r < g_veneer_end && (r & (kVeneerSize - 1)) == kVeneerRetOffset) veneer_ret = r;
   }
@@ -1861,7 +1948,7 @@ int guest_cpu_describe_thread(char* out, size_t size) {
   }
   uint64_t ret = 0;
   std::memcpy(&ret, reinterpret_cast<const void*>(st.gregs[REG_RSP]), sizeof(ret));
-  const char* name = t.hle_id < g_functions.size() ? g_functions[t.hle_id].name : "?";
+  const char* name = t.hle_id < g_published.load(std::memory_order_acquire) ? HostEntry(t.hle_id).name : "?";
   return std::snprintf(out, size, "  guest in host function %s, called from %#llx (rdi=%#llx rsi=%#llx)\n",
                        name ? name : "?", (unsigned long long)ret, (unsigned long long)st.gregs[REG_RDI],
                        (unsigned long long)st.gregs[REG_RSI]);

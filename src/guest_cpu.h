@@ -12,6 +12,9 @@ extern "C" {
 #endif
 /* Calling convention the guest uses to call a host function. */
 typedef enum { GUEST_ABI_SYSV = 0, GUEST_ABI_MS = 1 } GuestAbi;
+/* Known single-argument runtime handlers can skip generic FEX marshalling. */
+typedef int32_t (*MutexCall)(void *);
+MutexCall runtime_mutex_fast_call(const void *fn);
 /* Before any other call (FEX: context, veneer pages). 0 on success. */
 int guest_cpu_init(void);
 /* Guest-callable address of a host function (the function itself on x86-64). */

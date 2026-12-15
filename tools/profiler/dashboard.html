@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uncharted profiler</title>
+<style>
+:root{--bg:#0f1115;--panel:#171a21;--panel2:#1d212a;--line:#2a2f3a;--text:#e6e8ee;--muted:#8b93a7;
+--accent:#5aa9ff;--good:#3ecf8e;--bad:#ff6b6b;--warn:#f5b04c;--gpu:#c08bff;--cpu:#5aa9ff;--t3:#3ecf8e;--t4:#f5b04c}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);
+font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 18px;border-bottom:1px solid var(--line);
+position:sticky;top:0;background:rgba(15,17,21,.96);z-index:5}
+header h1{font-size:16px;margin:0 12px 0 0;font-weight:600;letter-spacing:.02em}
+select,button,input{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;
+padding:6px 10px;font:inherit}button{cursor:pointer}button:hover{border-color:var(--accent)}
+button.on{background:var(--accent);color:#05101f;border-color:var(--accent)}
+main{padding:14px 18px;display:grid;gap:14px;grid-template-columns:repeat(12,1fr)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0}
+.card h2{font-size:13px;margin:0 0 8px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+.span12{grid-column:span 12}.span8{grid-column:span 8}.span6{grid-column:span 6}.span4{grid-column:span 4}
+@media(max-width:1100px){.span8,.span6,.span4{grid-column:span 12}}
+.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
+.kpi{background:var(--panel2);border-radius:10px;padding:8px 10px}
+.kpi .v{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums}.kpi .l{font-size:11px;color:var(--muted)}
+.kpi .d{font-size:11px}.up{color:var(--good)}.down{color:var(--bad)}
+canvas{width:100%;display:block;border-radius:8px;background:var(--panel2);cursor:crosshair}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}td.n{text-align:right}
+.scroll{max-height:340px;overflow:auto}
+.muted{color:var(--muted)}.pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;margin-right:4px}
+.high{background:#3a1f25;color:#ff9a9a}.medium{background:#3a3020;color:#ffd08a}.low{background:#20303a;color:#9ad0ff}
+.diag{border-left:3px solid var(--accent);padding:6px 10px;margin:8px 0;background:var(--panel2);border-radius:6px}
+.diag ul{margin:4px 0 4px 18px;padding:0}.legend span{margin-right:12px;font-size:12px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+#status{font-size:12px;color:var(--muted)}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.small{font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Uncharted profiler</h1>
+  <select id="cap" title="capture"></select>
+  <span class="muted small">vs</span>
+  <select id="cmp" title="compare with"><option value="">(no comparison)</option></select>
+  <label class="small muted">warmup s <input id="warmup" type="number" value="10" min="0" style="width:64px"></label>
+  <label class="small muted"><input id="skipLoad" type="checkbox" checked> skip loading</label>
+  <button id="resetZoom">Whole capture</button>
+  <button id="live">Live</button>
+  <button id="export">Export report</button>
+  <span id="status"></span>
+</header>
+<main>
+  <section class="card span12"><h2>Summary <span id="rangeLabel" class="muted small"></span></h2><div class="kpis" id="kpis"></div></section>
+  <section class="card span12"><h2>Frame times (drag to zoom, click a frame)</h2>
+    <div class="legend small"><span><i style="background:var(--accent)"></i>frame time (present)</span>
+    <span><i style="background:var(--gpu)"></i>GPU busy</span><span><i style="background:var(--warn)"></i>compile</span>
+    <span><i style="background:#666"></i>loading</span><span><i style="background:var(--bad)"></i>stutter</span></div>
+    <canvas id="ft" height="240"></canvas><div id="frameInfo" class="small muted" style="margin-top:6px"></div></section>
+  <section class="card span8"><h2>CPU and GPU over time</h2><canvas id="cpugpu" height="200"></canvas>
+    <div class="legend small"><span><i style="background:var(--cpu)"></i>process CPU (cores)</span>
+    <span><i style="background:var(--gpu)"></i>GPU busy ms/frame</span><span><i style="background:var(--t3)"></i>GPU idle ms/frame</span>
+    <span><i style="background:var(--t4)"></i>GPU busy % (driver)</span></div></section>
+  <section class="card span4"><h2>Frame time histogram</h2><canvas id="hist" height="200"></canvas></section>
+  <section class="card span12"><h2>Bottlenecks</h2><div id="diags"></div></section>
+  <section class="card span6"><h2>Threads</h2><div class="scroll"><table id="threads"></table></div></section>
+  <section class="card span6"><h2>Device: temperature, clocks, power</h2><canvas id="device" height="200"></canvas>
+    <div class="legend small"><span><i style="background:var(--bad)"></i>battery &deg;C</span><span><i style="background:var(--warn)"></i>SoC max &deg;C</span>
+    <span><i style="background:var(--cpu)"></i>fast cores GHz</span><span><i style="background:var(--gpu)"></i>GPU GHz</span>
+    <span><i style="background:var(--good)"></i>discharge W</span></div><div id="devnote" class="small muted"></div></section>
+  <section class="card span6"><h2>Renderer counters</h2><div class="scroll"><table id="counters"></table></div></section>
+  <section class="card span6"><h2>Waits and synchronization</h2><div class="scroll"><table id="waits"></table></div>
+    <canvas id="waitchart" height="140" style="margin-top:8px"></canvas></section>
+  <section class="card span6"><h2>Most expensive GPU work</h2><div class="scroll"><table id="labels"></table></div></section>
+  <section class="card span6"><h2>Most expensive host functions (deep, sampled)</h2><div class="scroll"><table id="hle"></table></div></section>
+  <section class="card span6"><h2>Shader and pipeline compiles</h2><div class="scroll"><table id="compiles"></table></div></section>
+  <section class="card span6"><h2>Memory, uploads, readbacks, faults</h2><canvas id="mem" height="160"></canvas>
+    <div class="legend small"><span><i style="background:var(--cpu)"></i>RSS GiB</span><span><i style="background:var(--warn)"></i>write faults/s (k)</span>
+    <span><i style="background:var(--gpu)"></i>uploads MB/s</span><span><i style="background:var(--bad)"></i>readback MB/s</span></div></section>
+  <section class="card span12" id="cmpCard" style="display:none"><h2>Comparison</h2><div id="cmpWarn"></div><div class="scroll" style="max-height:520px"><table id="cmpTable"></table></div></section>
+  <section class="card span12"><h2>Capture quality and metadata</h2><div id="quality" class="small"></div></section>
+</main>
+<script>
+"use strict";
+const EMBED = window.__EMBED__ || null;
+const $ = id => document.getElementById(id);
+let S = null, SER = null, B = null, CMP = null, zoom = null, liveTimer = null, curId = null;
+const fmt = (v, d = 1) => v === null || v === undefined || Number.isNaN(v) ? "n/a" : (typeof v === "number" ? v.toFixed(d) : String(v));
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+async function api(path) { const r = await fetch(path); if (!r.ok) throw new Error(path + ": " + r.status); return r.json(); }
+
+async function init() {
+  if (EMBED) {
+    $("cap").innerHTML = `<option>${esc(EMBED.summary.name)}</option>`;
+    ["live", "export"].forEach(id => $(id).style.display = "none");
+    $("cmp").style.display = "none";
+    S = EMBED.summary; SER = EMBED.series; B = EMBED.bottlenecks; CMP = EMBED.compare || null;
+    render(); return;
+  }
+  const list = await api("/api/captures");
+  $("cap").innerHTML = list.map(c => `<option value="${esc(c.id)}">${esc(c.id)}</option>`).join("");
+  $("cmp").innerHTML = `<option value="">(no comparison)</option>` + list.map(c => `<option value="${esc(c.id)}">${esc(c.id)}</option>`).join("");
+  const want = new URLSearchParams(location.search).get("id");
+  if (want) $("cap").value = want;
+  ["cap", "cmp", "warmup", "skipLoad"].forEach(id => $(id).addEventListener("change", load));
+  $("live").addEventListener("click", toggleLive);
+  $("export").addEventListener("click", () => { location.href = `/api/capture/${encodeURIComponent($("cap").value)}/report.html`; });
+  await load();
+}
+$("resetZoom").addEventListener("click", () => { zoom = null; render(); });
+
+async function load() {
+  const id = $("cap").value; if (!id) return; curId = id;
+  const q = `?warmup=${encodeURIComponent($("warmup").value)}&skip_loading=${$("skipLoad").checked ? 1 : 0}`;
+  $("status").textContent = "loading...";
+  try {
+    const [s, ser, b] = await Promise.all([api(`/api/capture/${encodeURIComponent(id)}/summary${q}`),
+      api(`/api/capture/${encodeURIComponent(id)}/series`), api(`/api/capture/${encodeURIComponent(id)}/bottlenecks${q}`)]);
+    S = s; SER = ser; B = b;
+    CMP = $("cmp").value ? await api(`/api/compare?a=${encodeURIComponent($("cmp").value)}&b=${encodeURIComponent(id)}&warmup=${encodeURIComponent($("warmup").value)}`) : null;
+    $("status").textContent = `${SER.frames.length} frames, updated ${new Date().toLocaleTimeString()}`;
+  } catch (e) { $("status").textContent = "error: " + e.message; return; }
+  render();
+}
+
+function toggleLive() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; $("live").classList.remove("on"); return; }
+  $("live").classList.add("on");
+  liveTimer = setInterval(async () => {
+    try { const st = await api("/api/live"); if (st.session && st.session !== curId) {
+        const opt = [...$("cap").options].some(o => o.value === st.session);
+        if (!opt) { $("cap").insertAdjacentHTML("afterbegin", `<option value="${esc(st.session)}">${esc(st.session)}</option>`); }
+        $("cap").value = st.session; }
+      await load(); } catch (e) { $("status").textContent = "live: " + e.message; }
+  }, 2000);
+}
+
+// ---------- statistics over a zoomed range (client side) ----------
+function pct(sorted, p) { if (!sorted.length) return null; const k = (sorted.length - 1) * p / 100, lo = Math.floor(k), hi = Math.ceil(k);
+  return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (k - lo); }
+function lowFps(ms, frac) { const w = [...ms].sort((a, b) => b - a); const n = Math.max(1, Math.ceil(w.length * frac));
+  const t = w.slice(0, n).reduce((a, b) => a + b, 0); return t > 0 ? n * 1000 / t : null; }
+function rangeStats(t0, t1) {
+  const ms = SER.frames.filter(f => f[0] >= t0 && f[0] <= t1 && !inLoading(f[0])).map(f => f[1]);
+  if (!ms.length) return null;
+  const sorted = [...ms].sort((a, b) => a - b), tot = ms.reduce((a, b) => a + b, 0);
+  return {frames: ms.length, fps: ms.length * 1000 / tot, low_1pct_fps: lowFps(ms, .01), low_01pct_fps: lowFps(ms, .001),
+    p50_ms: pct(sorted, 50), p90_ms: pct(sorted, 90), p95_ms: pct(sorted, 95), p99_ms: pct(sorted, 99), p99_9_ms: pct(sorted, 99.9),
+    max_ms: sorted[sorted.length - 1], ms};
+}
+function inLoading(t) { return $("skipLoad").checked && (SER.loading || []).some(r => t >= r[0] && t <= r[1]); }
+
+// ---------- rendering ----------
+function render() {
+  if (!S || !SER) return;
+  const full = [SER.frames.length ? SER.frames[0][0] : 0, SER.frames.length ? SER.frames[SER.frames.length - 1][0] : 1];
+  const win = zoom || [S.window.start_s ?? full[0], S.window.end_s ?? full[1]];
+  const rs = zoom ? rangeStats(win[0], win[1]) : null;
+  $("rangeLabel").textContent = `${fmt(win[0], 1)} - ${fmt(win[1], 1)} s` + (zoom ? " (zoomed)" : " (measurement window)");
+  kpis(rs); frameChart(full, win); cpuGpu(full, win); hist(rs ? rs.ms : SER.frames.filter(f => f[0] >= win[0] && f[0] <= win[1]).map(f => f[1]));
+  diags(); threads(); counters(); waits(full, win); labels(); hle(); compiles(win); device(full, win); mem(full, win); quality(); compare();
+}
+
+function kpis(rs) {
+  const f = rs || S.frames, g = S.gpu, t = S.telemetry, c = CMP && !rs ? CMP.rows : null;
+  const diff = (name) => { if (!c) return ""; const r = c.find(x => x.metric === name); if (!r || r.pct == null) return "";
+    const good = r.better === "higher" ? r.diff > 0 : r.diff < 0; return `<div class="d ${good ? "up" : "down"}">${r.diff > 0 ? "+" : ""}${r.pct.toFixed(1)}% vs ${esc(CMP.a)}</div>`; };
+  const k = [["FPS", fmt(f.fps), diff("FPS")], ["1% low", fmt(f.low_1pct_fps), diff("1% low FPS")], ["0.1% low", fmt(f.low_01pct_fps), diff("0.1% low FPS")],
+    ["P50 ms", fmt(f.p50_ms, 2)], ["P90 ms", fmt(f.p90_ms, 2)], ["P95 ms", fmt(f.p95_ms, 2)], ["P99 ms", fmt(f.p99_ms, 2), diff("p99 frame time (ms)")],
+    ["P99.9 ms", fmt(f.p99_9_ms, 2)], ["Max ms", fmt(f.max_ms, 1)], ["Frames", fmt(f.frames, 0)]];
+  if (!rs) k.push(["Stutters", fmt(S.frames.stutters, 0), diff("stutters")], ["Missed budget", fmt(S.frames.missed_budget, 0)]);
+  k.push(["GPU busy ms", g.available ? fmt(g.busy_ms_mean, 2) : "n/a"], ["GPU / frame", g.available && g.busy_vs_frame ? fmt(100 * g.busy_vs_frame, 0) + "%" : "n/a"],
+    ["Process CPU", S.cpu.available ? fmt(S.cpu.process_cores_busy, 2) + " cores" : "n/a"],
+    ["Battery °C", t.battery_c ? fmt(t.battery_c.last) : "n/a"], ["Drain W", t.discharge_w ? fmt(t.discharge_w.mean, 2) : "n/a"],
+    ["mJ / frame", fmt(t.energy_mj_per_frame, 0), diff("energy (mJ/frame, battery)")], ["FPS cap", S.fps_cap ? S.fps_cap : "off"], ["Mode", S.mode]);
+  $("kpis").innerHTML = k.map(([l, v, d]) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div>${d || ""}</div>`).join("");
+}
+
+function setupCanvas(cv) { const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.getAttribute("height") * 1;
+  cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px"; const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); return [g, w, h]; }
+function axes(g, w, h, x0, x1, y1, unit, pad) {
+  g.strokeStyle = "#2a2f3a"; g.fillStyle = "#8b93a7"; g.font = "11px system-ui"; g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) { const y = pad.t + (h - pad.t - pad.b) * i / 4; g.beginPath(); g.moveTo(pad.l, y); g.lineTo(w - pad.r, y); g.stroke();
+    g.fillText(fmt(y1 * (1 - i / 4), y1 < 10 ? 1 : 0) + unit, 4, y + 4); }
+  for (let i = 0; i <= 6; i++) { const x = pad.l + (w - pad.l - pad.r) * i / 6; g.fillText(fmt(x0 + (x1 - x0) * i / 6, 0) + "s", x - 8, h - 4); }
+}
+// Draws points [t, v] as min/max per pixel column: long captures stay fast.
+function plot(g, pts, x0, x1, y1, w, h, pad, color, idx = 1, mode = "line") {
+  const W = w - pad.l - pad.r, H = h - pad.t - pad.b; if (!pts.length || x1 <= x0) return;
+  const cols = new Map(); for (const p of pts) { if (p[0] < x0 || p[0] > x1 || p[idx] == null) continue;
+    const c = Math.round((p[0] - x0) / (x1 - x0) * W); const e = cols.get(c); if (e) { e[0] = Math.min(e[0], p[idx]); e[1] = Math.max(e[1], p[idx]); } else cols.set(c, [p[idx], p[idx]]); }
+  g.strokeStyle = color; g.fillStyle = color; g.lineWidth = 1.3; g.beginPath(); let first = true;
+  for (const [c, [lo, hi]] of [...cols.entries()].sort((a, b) => a[0] - b[0])) { const x = pad.l + c;
+    const yl = pad.t + H * (1 - Math.min(lo, y1) / y1), yh = pad.t + H * (1 - Math.min(hi, y1) / y1);
+    if (mode === "dots") { g.fillRect(x - 1, yh - 1, 2, 2); continue; }
+    if (first) { g.moveTo(x, yh); first = false; } else g.lineTo(x, yh); if (yl !== yh) g.lineTo(x, yl); }
+  if (mode !== "dots") g.stroke();
+}
+
+let drag = null;
+function frameChart(full, win) {
+  const cv = $("ft"), [g, w, h] = setupCanvas(cv), pad = {l: 44, r: 8, t: 8, b: 18};
+  const vis = SER.frames.filter(f => f[0] >= win[0] && f[0] <= win[1]).map(f => f[1]).sort((a, b) => a - b);
+  const y1 = Math.max(20, Math.min(250, (pct(vis, 99.5) || 33) * 1.4));
+  axes(g, w, h, win[0], win[1], y1, "ms", pad);
+  const W = w - pad.l - pad.r, X = t => pad.l + (t - win[0]) / (win[1] - win[0]) * W;
+  g.fillStyle = "rgba(120,120,120,.18)"; (SER.loading || []).forEach(r => { if (r[1] < win[0] || r[0] > win[1]) return; g.fillRect(X(Math.max(r[0], win[0])), pad.t, X(Math.min(r[1], win[1])) - X(Math.max(r[0], win[0])), h - pad.t - pad.b); });
+  if (S.fps_cap) { const yb = pad.t + (h - pad.t - pad.b) * (1 - (1000 / S.fps_cap) / y1); g.strokeStyle = "rgba(62,207,142,.5)"; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(pad.l, yb); g.lineTo(w - pad.r, yb); g.stroke(); g.setLineDash([]); }
+  plot(g, SER.gpu, win[0], win[1], y1, w, h, pad, "rgba(192,139,255,.85)", 1);
+  plot(g, SER.frames, win[0], win[1], y1, w, h, pad, "#5aa9ff", 1);
+  g.fillStyle = "#f5b04c"; SER.compiles.forEach(c => { if (c[0] >= win[0] && c[0] <= win[1]) g.fillRect(X(c[0]) - 1, h - pad.b - 6, 2, 6); });
+  g.fillStyle = "#ff6b6b"; stutterIdx().forEach(i => { const f = SER.frames[i]; if (f[0] >= win[0] && f[0] <= win[1]) g.fillRect(X(f[0]) - 1.5, pad.t, 3, 4); });
+  g.fillStyle = "#e6e8ee"; SER.marks.forEach(m => { if (m[0] >= win[0] && m[0] <= win[1]) { g.fillRect(X(m[0]), pad.t, 1, h - pad.t - pad.b); g.fillText(m[1], X(m[0]) + 3, pad.t + 12); } });
+  cv.onmousedown = e => { drag = [e.offsetX, e.offsetX]; };
+  cv.onmousemove = e => { if (drag) { drag[1] = e.offsetX; frameChart(full, win); g.fillStyle = "rgba(90,169,255,.15)"; g.fillRect(Math.min(...drag), pad.t, Math.abs(drag[1] - drag[0]), h - pad.t - pad.b); } };
+  cv.onmouseup = e => { const d = drag; drag = null; const T = x => win[0] + (x - pad.l) / W * (win[1] - win[0]);
+    if (d && Math.abs(d[1] - d[0]) > 6) { zoom = [Math.max(full[0], T(Math.min(...d))), Math.min(full[1], T(Math.max(...d)))]; render(); }
+    else frameInfo(T(e.offsetX)); };
+}
+let _st = null, _stLen = -1;
+function stutterIdx() { if (_stLen === SER.frames.length) return _st; const out = [], hist = [];
+  SER.frames.forEach((f, i) => { if (hist.length >= 5) { const m = [...hist].sort((a, b) => a - b)[hist.length >> 1]; if (f[1] > 2 * m && f[1] > 8) out.push(i); }
+    hist.push(f[1]); if (hist.length > 30) hist.shift(); }); _st = out; _stLen = SER.frames.length; return out; }
+
+function frameInfo(t) {
+  let best = null, bd = 1e9; for (const f of SER.frames) { const d = Math.abs(f[0] - t); if (d < bd) { bd = d; best = f; } }
+  if (!best) return;
+  const near = (arr, dt) => arr.filter(x => Math.abs(x[0] - best[0]) <= dt);
+  const flip = near(SER.flips, 0.05).slice(-1)[0], gpu = near(SER.gpu, 0.05).slice(-1)[0];
+  const comps = near(SER.compiles, 0.2), marks = near(SER.marks, 1);
+  const s = SER.samples.filter(x => x.t <= best[0]).slice(-1)[0] || {};
+  $("frameInfo").innerHTML = `<b>Frame at ${best[0].toFixed(3)} s: ${best[1].toFixed(2)} ms</b> (${(1000 / best[1]).toFixed(0)} FPS)` +
+    (gpu ? ` &middot; GPU busy ${gpu[1]} ms, idle ${gpu[2]} ms` : " &middot; GPU: n/a") +
+    (flip ? ` &middot; guest frame: ${flip[1]} draws, ${flip[2]} dispatches, ${flip[3]} submits, ${flip[4]} read faults (${flip[5]} ms), ${(flip[6] / 1024).toFixed(0)} KiB uploaded, waits ${flip[7]} ms` : "") +
+    (comps.length ? ` &middot; <span style="color:var(--warn)">${comps.length} compile(s) within 200 ms: ${comps.map(c => c[1] + " ms").join(", ")}</span>` : "") +
+    (marks.length ? ` &middot; marks: ${marks.map(m => esc(m[1])).join(", ")}` : "") +
+    (s.battery_c != null ? ` &middot; battery ${s.battery_c} °C` : "");
+}
+
+function cpuGpu(full, win) {
+  const cv = $("cpugpu"), [g, w, h] = setupCanvas(cv), pad = {l: 44, r: 8, t: 8, b: 18};
+  const cpu = SER.samples.filter(s => s.cpu_cores != null).map(s => [s.t, s.cpu_cores]);
+  const busy = (SER.host || []).filter(x => x.gpu_busy_pct != null).map(x => [x.t, x.gpu_busy_pct / 10]);
+  // The scale follows the 99th percentile in view: loading screens' long GPU idle would flatten the rest.
+  const inView = SER.gpu.filter(x => x[0] >= win[0] && x[0] <= win[1]).flatMap(x => [x[1], x[2]]).sort((a, b) => a - b);
+  const y1 = Math.max(4, ...cpu.map(c => c[1]), pct(inView, 99) || 0) * 1.15;
+  axes(g, w, h, win[0], win[1], y1, "", pad);
+  plot(g, cpu, win[0], win[1], y1, w, h, pad, "#5aa9ff"); plot(g, SER.gpu, win[0], win[1], y1, w, h, pad, "#c08bff", 1);
+  plot(g, SER.gpu, win[0], win[1], y1, w, h, pad, "#3ecf8e", 2); plot(g, busy, win[0], win[1], y1, w, h, pad, "#f5b04c");
+}
+function hist(ms) {
+  const cv = $("hist"), [g, w, h] = setupCanvas(cv); const edges = [0, 8, 12, 16.7, 20, 25, 33.4, 40, 50, 67, 100, 1e9];
+  const n = edges.slice(1).map((e, i) => ms.filter(x => x >= edges[i] && x < e).length); const m = Math.max(1, ...n);
+  const bw = (w - 20) / n.length; g.font = "11px system-ui";
+  n.forEach((c, i) => { const bh = (h - 34) * c / m; g.fillStyle = edges[i] >= 33.4 ? "#ff6b6b" : edges[i] >= 16.7 ? "#f5b04c" : "#5aa9ff";
+    g.fillRect(10 + i * bw + 2, h - 20 - bh, bw - 4, bh); g.fillStyle = "#8b93a7"; g.fillText(edges[i] < 1e8 ? String(edges[i]) : "", 10 + i * bw + 2, h - 6);
+    if (c) g.fillText(String(c), 10 + i * bw + 2, h - 24 - bh); });
+}
+function diags() {
+  $("diags").innerHTML = (B || []).map(d => `<div class="diag"><span class="pill ${d.confidence}">${d.confidence}</span><b>${esc(d.title)}</b>
+    <span class="muted small"> ${d.time_range_s ? fmt(d.time_range_s[0]) + "-" + fmt(d.time_range_s[1]) + " s" : ""}</span>
+    <ul>${d.evidence.map(e => `<li>${esc(e)}</li>`).join("")}</ul>
+    ${d.investigate.length ? `<div class="small muted">Look at: ${d.investigate.map(esc).join("; ")}</div>` : ""}
+    <div class="small muted">Confirm with: ${esc(d.confirm_with)}</div></div>`).join("") || "<span class='muted'>none</span>";
+}
+function threads() {
+  const t = S.threads || [];
+  $("threads").innerHTML = t.length ? `<tr><th>thread</th><th>tid</th><th class="n">CPU %</th><th class="n">run-queue wait %</th><th>cores (samples)</th></tr>` +
+    t.map(r => `<tr><td>${esc(r.name)}</td><td>${r.tid}</td><td class="n">${fmt(r.cpu_pct)}</td><td class="n">${fmt(r.runq_wait_pct)}</td><td class="small">${esc(Object.entries(r.cores).map(([c, n]) => "cpu" + c + ":" + n).join(" "))}</td></tr>`).join("")
+    : "<tr><td class='muted'>per-thread data: detailed or deep mode</td></tr>";
+}
+function counters() {
+  const c = S.counters; if (!c.available) { $("counters").innerHTML = `<tr><td class="muted">${esc(c.why)}</td></tr>`; return; }
+  const der = Object.entries(c.derived || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n" colspan="2">${fmt(v, 2)}</td></tr>`).join("");
+  $("counters").innerHTML = `<tr><th>counter</th><th class="n">per frame</th><th class="n">per second</th></tr>` +
+    Object.values(c.rates).map(r => `<tr><td>${esc(r.label)}</td><td class="n">${fmt(r.per_frame, 1)}</td><td class="n">${fmt(r.per_s, 0)}</td></tr>`).join("") + der +
+    (c.zero_in_window.length ? `<tr><td colspan="3" class="small muted">zero in this window (counted, none happened): ${c.zero_in_window.map(esc).join(", ")}</td></tr>` : "");
+}
+function waits(full, win) {
+  const c = S.counters; if (!c.available) { $("waits").innerHTML = `<tr><td class="muted">${esc(c.why)}</td></tr>`; return; }
+  $("waits").innerHTML = `<tr><th>wait</th><th class="n">ms / frame</th><th class="n">ms / s</th></tr>` +
+    Object.values(c.waits).sort((a, b) => b.ms_per_s - a.ms_per_s).map(r => `<tr><td>${esc(r.label)}</td><td class="n">${fmt(r.ms_per_frame, 2)}</td><td class="n">${fmt(r.ms_per_s, 1)}</td></tr>`).join("") +
+    `<tr><td colspan="3" class="small muted">Sums over threads; waits on different threads overlap, and idle waits are included where noted.</td></tr>`;
+  const cv = $("waitchart"), [g, w, h] = setupCanvas(cv), pad = {l: 44, r: 8, t: 8, b: 18};
+  const keys = [["tick_wait_ms", "#ff6b6b"], ["sync_recording_ms", "#f5b04c"], ["host_copies_wait_ms", "#c08bff"], ["pipe_drain_ms", "#5aa9ff"], ["mutex_wait_ms", "#3ecf8e"]];
+  const y1 = Math.max(10, ...SER.samples.flatMap(s => keys.map(k => s[k[0]] || 0))) * 1.1; axes(g, w, h, win[0], win[1], y1, "", pad);
+  keys.forEach(([k, col]) => plot(g, SER.samples.filter(s => s[k] != null).map(s => [s.t, s[k]]), win[0], win[1], y1, w, h, pad, col));
+}
+function labels() {
+  const l = S.gpu_labels || []; $("labels").innerHTML = l.length ? `<tr><th>pass / shader</th><th class="n">ms/s</th><th class="n">share</th><th class="n">draws</th></tr>` +
+    l.map(r => `<tr><td class="small">${esc(r.name)}</td><td class="n">${fmt(r.ms_per_s, 2)}</td><td class="n">${fmt(100 * r.share, 1)}%</td><td class="n">${fmt(r.draws, 0)}</td></tr>`).join("")
+    : "<tr><td class='muted'>GPU labels: detailed (per pass) or deep (per shader) mode</td></tr>";
+}
+function hle() {
+  const l = S.host_functions || []; $("hle").innerHTML = l.length ? `<tr><th>function</th><th class="n">mean µs</th><th class="n">max µs</th><th class="n">est. calls</th><th class="n">est. ms total</th></tr>` +
+    l.map(r => `<tr><td>${esc(r.name)}</td><td class="n">${fmt(r.mean_us, 2)}</td><td class="n">${fmt(r.max_us, 0)}</td><td class="n">${fmt(r.est_calls, 0)}</td><td class="n">${fmt(r.est_total_ms, 0)}</td></tr>`).join("")
+    : "<tr><td class='muted'>host function times: deep mode</td></tr>";
+}
+function compiles(win) {
+  const c = SER.compiles.filter(x => x[0] >= win[0] && x[0] <= win[1]).sort((a, b) => b[1] - a[1]).slice(0, 60);
+  $("compiles").innerHTML = `<tr><td colspan="3" class="small muted">${S.compiles.count} in the window, ${fmt(S.compiles.total_ms, 0)} ms, ${S.compiles.over_16ms} over a 60 FPS frame. ${esc(S.compiles.note)}</td></tr>` +
+    (c.length ? `<tr><th>at s</th><th class="n">ms</th><th>kind</th></tr>` + c.map(x => `<tr><td>${fmt(x[0], 2)}</td><td class="n">${fmt(x[1], 1)}</td><td>${esc(x[2])}</td></tr>`).join("") : "");
+}
+function device(full, win) {
+  const cv = $("device"), [g, w, h] = setupCanvas(cv), pad = {l: 44, r: 8, t: 8, b: 18};
+  const bat = SER.samples.filter(s => s.battery_c != null).map(s => [s.t, s.battery_c]);
+  const soc = (SER.host || []).filter(s => s.soc_max_c != null).map(s => [s.t, s.soc_max_c]);
+  const big = SER.samples.filter(s => s.cpu_mhz).map(s => [s.t, Math.max(...s.cpu_mhz.slice(-2)) / 100]);
+  const gh = [...SER.samples.filter(s => s.gpu_hz).map(s => [s.t, s.gpu_hz / 1e8]), ...(SER.host || []).filter(s => s.gpu_hz).map(s => [s.t, s.gpu_hz / 1e8])];
+  const pw = SER.samples.filter(s => s.discharge_w != null).map(s => [s.t, s.discharge_w * 5]);
+  const y1 = 100; axes(g, w, h, win[0], win[1], y1, "", pad);
+  plot(g, bat, win[0], win[1], y1, w, h, pad, "#ff6b6b"); plot(g, soc, win[0], win[1], y1, w, h, pad, "#f5b04c");
+  plot(g, big, win[0], win[1], y1, w, h, pad, "#5aa9ff"); plot(g, gh, win[0], win[1], y1, w, h, pad, "#c08bff"); plot(g, pw, win[0], win[1], y1, w, h, pad, "#3ecf8e");
+  const t = S.telemetry; $("devnote").innerHTML = `Scale: °C as is, GHz ×10, W ×5. ${esc(t.energy_note || "")}. GPU clock from: ${esc(t.gpu_mhz_source || "n/a")}. ` +
+    (t.unavailable_in_app.length ? `Not readable by the app: ${t.unavailable_in_app.map(esc).join(", ")}.` : "") + (t.charging ? " <b>Charging during the capture.</b>" : "");
+}
+function mem(full, win) {
+  const cv = $("mem"), [g, w, h] = setupCanvas(cv), pad = {l: 44, r: 8, t: 8, b: 18};
+  const rss = SER.samples.filter(s => s.rss_kb).map(s => [s.t, s.rss_kb / 1048576]);
+  const flt = SER.samples.filter(s => s.tracker_faults != null).map(s => [s.t, s.tracker_faults / 1000]);
+  const up = SER.samples.filter(s => s.buffer_upload_bytes != null).map(s => [s.t, (s.buffer_upload_bytes + (s.image_upload_bytes || 0)) / 1048576]);
+  const rb = SER.samples.filter(s => s.readback_bytes != null).map(s => [s.t, s.readback_bytes / 1048576]);
+  const y1 = Math.max(4, ...rss.map(x => x[1]), ...flt.map(x => x[1]), ...up.map(x => x[1]), ...rb.map(x => x[1])) * 1.1;
+  axes(g, w, h, win[0], win[1], y1, "", pad);
+  [[rss, "#5aa9ff"], [flt, "#f5b04c"], [up, "#c08bff"], [rb, "#ff6b6b"]].forEach(([p, c]) => plot(g, p, win[0], win[1], y1, w, h, pad, c));
+}
+function quality() {
+  const q = S.quality, b = S.build || {};
+  $("quality").innerHTML = `<div>${q.issues.length ? "<b>Issues:</b><ul>" + q.issues.map(i => `<li>${esc(i)}</li>`).join("") + "</ul>" : "No issues found."}</div>
+    <div class="muted">${esc(S.game)} &middot; ${esc(S.device)} &middot; Android ${esc(S.android)} &middot; ${esc(S.gpu_driver)} &middot; render ${esc(S.render_resolution)} &middot; display ${esc(S.display)}
+    &middot; app ${esc(S.app_version)} &middot; build ${esc(b.revision)} (+${esc(b.uncommitted_files)} uncommitted, ${esc(b.diff_hash)}) ${esc(b.gpu_cpu)} ${esc(b.gpu_opt)} LTO ${esc(b.gpu_lto)}
+    &middot; ${q.frames_total} frames, ${q.samples} samples, ${q.dropped_events} dropped events.</div>`;
+}
+function compare() {
+  if (!CMP) { $("cmpCard").style.display = "none"; return; }
+  $("cmpCard").style.display = "";
+  $("cmpWarn").innerHTML = CMP.warnings.length ? `<div class="diag" style="border-color:var(--warn)"><b>Not like for like:</b><ul>${CMP.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul></div>` : "";
+  $("cmpTable").innerHTML = `<tr><th>metric</th><th class="n">${esc(CMP.a)}</th><th class="n">${esc(CMP.b)}</th><th class="n">difference</th><th class="n">%</th></tr>` +
+    CMP.rows.map(r => { const good = r.diff == null ? null : (r.better === "higher" ? r.diff > 0 : r.diff < 0);
+      return `<tr><td>${esc(r.metric)}</td><td class="n">${fmt(r.a, 2)}</td><td class="n">${fmt(r.b, 2)}</td><td class="n ${good == null ? "" : good ? "up" : "down"}">${r.diff == null ? "n/a" : (r.diff > 0 ? "+" : "") + fmt(r.diff, 2)}</td><td class="n">${r.pct == null ? "" : (r.pct > 0 ? "+" : "") + fmt(r.pct, 1) + "%"}</td></tr>`; }).join("");
+}
+window.addEventListener("resize", () => render());
+init().catch(e => { $("status").textContent = "error: " + e.message; });
+</script>
+</body>
+</html>

@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <array>
+#include <optional>
+
 #include "video_core/amdgpu/regs_texture.h"
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -15,8 +18,9 @@ namespace VideoCore {
 
 class Sampler {
 public:
+    using Border = std::optional<std::array<u32, 4>>;
     explicit Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
-                     const AmdGpu::BorderColorBuffer border_color_base, bool is_depth,
+                     const Border& border, bool is_depth,
                      float extra_lod_bias = 0.0f);
     ~Sampler();
 
