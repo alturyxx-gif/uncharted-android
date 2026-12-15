@@ -944,6 +944,10 @@ public:
     [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
         return !(is_rendering && render_state == state);
     }
+    /// bbport: the pass this state would begin reopens the one that just ended (a resume).
+    [[nodiscard]] bool WillResume(const RenderState& state) const {
+        return !is_rendering && have_last_ended && state == last_ended_state;
+    }
 
     /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
     static inline std::atomic<u64> direct_recordings{0};

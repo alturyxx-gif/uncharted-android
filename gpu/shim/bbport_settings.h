@@ -20,20 +20,21 @@ enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerforman
 enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenCount };
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugViewCount };
 
-/// Game effects switched by the community patches at start (patches.py EFFECTS): ini key,
-/// menu label, default (the game's own behaviour).
+/// Game effects (ini key, menu label, default: the game's own behaviour). Uncharted: DoF, SSAO and
+/// sun shadows are switched live in the renderer (vk_rasterizer.cpp EffectReplacement); the
+/// others drove Bloodborne patches only (patches.py EFFECTS).
 struct Effect {
     const char* key;
     const char* label;
     bool default_on;
 };
 inline constexpr Effect Effects[] = {
-    {"effect_chromatic_aberration", "Chromatic aberration", true},
+    {"effect_chromatic_aberration", "Chromatic aberration (no effect in Uncharted yet)", true},
     {"effect_dof", "Depth of field (DoF)", true},
-    {"effect_motion_blur", "Motion blur", true},
+    {"effect_motion_blur", "Motion blur (Uncharted: use the game's Options > Display)", true},
     {"effect_ssao", "Ambient occlusion (SSAO)", true},
-    {"effect_game_aa", "Game's own anti-aliasing", true},
-    {"effect_dynamic_shadows", "Dynamic light shadows", true},
+    {"effect_game_aa", "Game's own anti-aliasing (no effect in Uncharted yet)", true},
+    {"effect_dynamic_shadows", "Sun shadows (off: no direct sunlight either)", true},
     {"effect_ssr", "SSR reflections (not in the original)", false},
     {"skip_intro", "Skip intro videos", false},
     {"debug_camera", "Free camera (Cross + L3)", false},

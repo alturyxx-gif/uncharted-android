@@ -1966,6 +1966,12 @@ struct LiveShaderDebug {
     std::atomic<u32> num_jittered{0};
     std::atomic<s64> next_read_ns{0};
     std::mutex read_mutex;
+    // "white <hash>,..." / "black <hash>,...": draws of these pixel shaders are replaced by a
+    // clear of their color targets to 1.0 / 0.0 (what a pass contributes, without drawing it).
+    static constexpr u32 MaxFilled = 32;
+    std::array<std::atomic<u64>, MaxFilled> filled{};
+    std::array<std::atomic<u8>, MaxFilled> fill_white{};
+    std::atomic<u32> num_filled{0};
 };
 
 const char* LiveShaderDebugFile() {
@@ -1990,12 +1996,27 @@ LiveShaderDebug& LiveDebug() {
     std::scoped_lock lk{std::adopt_lock, state.read_mutex};
     state.next_read_ns.store(now + 250'000'000, std::memory_order_relaxed);
     std::vector<u64> skip, jitter;
+    std::vector<std::pair<u64, bool>> fill;
     u64 trace = 0;
     if (FILE* f = std::fopen(path, "r")) {
         char line[4096];
         while (std::fgets(line, sizeof(line), f)) {
             const bool is_skip = std::strncmp(line, "skip ", 5) == 0;
             const bool is_jitter = std::strncmp(line, "jitter ", 7) == 0;
+            const bool is_white = std::strncmp(line, "white ", 6) == 0;
+            const bool is_black = std::strncmp(line, "black ", 6) == 0;
+            if (is_white || is_black) {
+                for (const char* p = line + 6; *p;) {
+                    char* end;
+                    const u64 value = std::strtoull(p, &end, 16);
+                    if (end == p) {
+                        break;
+                    }
+                    fill.push_back({value, is_white});
+                    p = *end == ',' ? end + 1 : end;
+                }
+                continue;
+            }
             if (!is_skip && !is_jitter && std::strncmp(line, "trace ", 6) != 0) {
                 continue;
             }
@@ -2032,6 +2053,16 @@ LiveShaderDebug& LiveDebug() {
         state.jittered[i].store(jitter[i], std::memory_order_relaxed);
     }
     state.num_jittered.store(jitter_count, std::memory_order_release);
+    const u32 fill_count = std::min<u32>(u32(fill.size()), LiveShaderDebug::MaxFilled);
+    if (fill_count != state.num_filled.load(std::memory_order_relaxed)) {
+        std::printf("Shader debug: %u passes replaced by clears\n", fill_count);
+    }
+    state.num_filled.store(0, std::memory_order_release);
+    for (u32 i = 0; i < fill_count; ++i) {
+        state.filled[i].store(fill[i].first, std::memory_order_relaxed);
+        state.fill_white[i].store(fill[i].second, std::memory_order_relaxed);
+    }
+    state.num_filled.store(fill_count, std::memory_order_release);
     if (state.trace.exchange(trace, std::memory_order_relaxed) != trace) {
         state.trace_generation.fetch_add(1, std::memory_order_relaxed);
         std::printf("Shader debug: skipping %u shaders, tracing %08x\n", count, u32(trace));
@@ -2131,6 +2162,70 @@ static bool JitterFullScreenPass(u64 hash) {
 
 // bbport: BB_SKIP_SHADERS=<hash>,...: draws and dispatches of these pixel/compute shaders
 // are not recorded (diagnostic: which pass of a frame causes a visual problem).
+// bbport: the game's effects that the settings switch off (bbport.ini effect_*, the launcher and
+// the in-game menu; live). Uncharted 3's passes, found on the PC by replacing each pass's output
+// (docs/profiling.md "Effect switches"): an effect that is off has its passes skipped and the
+// image the rest of the frame reads cleared to the value that means "no effect".
+static bool EffectOff(const char* key) {
+    for (int e = 0; e < BbSettings::EffectCount; ++e) {
+        if (std::strcmp(BbSettings::Effects[e].key, key) == 0) {
+            return !BbSettings::Get().effects[e].load(std::memory_order_relaxed);
+        }
+    }
+    return false;
+}
+
+// -2: skip the draw or dispatch, >= 0: replace it by a clear to that value, -1: run it.
+static float EffectReplacement(u64 hash) {
+    switch (u32(hash)) {
+    // SSAO: the occlusion of the ambient light (RGBA8, full size): computed (a0b87e41), blurred
+    // (99086cd4, 302d11fa), filtered over frames (71c040c9, 006d71bb); the lighting reads one of
+    // the intermediate images too, so each pass's image is cleared to white (no occlusion).
+    case 0xa0b87e41u:
+    case 0x99086cd4u:
+    case 0x302d11fau:
+    case 0x71c040c9u:
+    case 0x006d71bbu:
+        return EffectOff("effect_ssao") ? 1.0f : -1.0f;
+    // Depth of field: the per-pixel blur amount (R8, full size). Black: nothing blurred.
+    case 0xd05ebf63u:
+        return EffectOff("effect_dof") ? 0.0f : -1.0f;
+    default:
+        return -1.0f;
+    }
+}
+
+// bbport: the live debug file's "white"/"black" passes: -1 when this pixel shader's draws are
+// drawn, else the value (0.0 or 1.0) their color targets are cleared to instead.
+static float FillValue(u64 hash) {
+    if (const float effect = EffectReplacement(hash); effect != -1.0f) {
+        static std::array<std::atomic<u32>, 8> noted{};
+        for (auto& n : noted) {
+            u32 cur = n.load(std::memory_order_relaxed);
+            if (cur == u32(hash)) {
+                break;
+            }
+            if (cur == 0 && n.compare_exchange_strong(cur, u32(hash))) {
+                std::printf("Effects: shader %08x replaced (%s)\n", u32(hash),
+                            effect == -2.0f ? "skipped" : effect > 0.5f ? "white" : "black");
+                break;
+            }
+        }
+        return effect;
+    }
+    if (!hash || !LiveShaderDebugFile()) {
+        return -1.0f;
+    }
+    auto& live = LiveDebug();
+    const u32 count = live.num_filled.load(std::memory_order_acquire);
+    for (u32 i = 0; i < count; ++i) {
+        if (u32(live.filled[i].load(std::memory_order_relaxed)) == u32(hash)) {
+            return live.fill_white[i].load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+        }
+    }
+    return -1.0f;
+}
+
 static bool SkipShader(u64 hash) {
     if (hash && LiveShaderDebugFile()) {
         auto& live = LiveDebug();
@@ -2167,7 +2262,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scheduler.PopPendingOperations();
     }
     if (const auto* skip_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        skip_ps && SkipShader(skip_ps->pgm_hash)) {
+        skip_ps && (SkipShader(skip_ps->pgm_hash) || FillValue(skip_ps->pgm_hash) == -2.0f)) {
         return;
     }
     if (SkipShader(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash)) {
@@ -2553,6 +2648,100 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
+    // bbport: shadows off (effect_dynamic_shadows): the sun's shadow map (2048x2048 depth only,
+    // no stencil) is not drawn but cleared to the near plane: everything is in the sun's shadow.
+    // (Cleared to the far plane nothing would be: the sun then lit the inside of buildings,
+    // U3 museum.) Outdoors this also removes the direct sunlight. BB_SHADOW_CLEAR=1: far.
+    // The draws replaced below go the whole way but for the draw command itself (as
+    // BB_NO_DRAW_PS): returning early would leave their bindings behind.
+    bool replaced_draw = false;
+    const bool no_color = std::none_of(
+        state.color_attachments.begin(), state.color_attachments.begin() + state.num_color_attachments,
+        [](const RenderAttachment& a) { return bool(a.image_view); });
+    if (no_color && state.width == 2048 && state.height == 2048 &&
+        state.depth_stencil_attachment.has_depth && !state.depth_stencil_attachment.has_stencil &&
+        EffectOff("effect_dynamic_shadows")) {
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            std::printf("Effects: shadows off: the 2048x2048 shadow map is cleared, not drawn\n");
+        }
+        state.depth_stencil_attachment.depth_clear = true;
+        static const float shadow_clear = [] {
+            const char* env = std::getenv("BB_SHADOW_CLEAR"); // test: the depth it is cleared to
+            return env ? float(std::atof(env)) : 0.0f;
+        }();
+        state.depth_stencil_attachment.clear_value[0] = std::bit_cast<u32>(shadow_clear);
+        replaced_draw = true;
+    }
+    // bbport: a pass replaced by a clear of its color targets (FillValue): set up as usual,
+    // begun with the clear, the draw command left out.
+    if (const auto* fill_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)]; fill_ps) {
+        if (const float fill = FillValue(fill_ps->pgm_hash); fill >= 0.0f) {
+            const u32 bits = std::bit_cast<u32>(fill);
+            for (u32 c = 0; c < state.num_color_attachments; ++c) {
+                if (state.color_attachments[c].image_view) {
+                    state.color_attachments[c].is_clear = 1;
+                    state.color_attachments[c].clear_value = {bits, bits, bits, bits};
+                }
+            }
+            replaced_draw = true;
+        }
+    }
+    // bbport diagnosis: BB_LOAD_REPORT=1: which passes load their targets. Per pass begun: the
+    // first draw's pixel and vertex shaders, the size, the attachments it loads (color, depth,
+    // stencil) and whether it reopens the pass that just ended; every 10 s the top 40 by loads.
+    static const bool load_report = std::getenv("BB_LOAD_REPORT") != nullptr;
+    if (load_report && scheduler.WillBeginRendering(state)) {
+        struct LoadEntry {
+            u64 passes = 0, color = 0, depth = 0, stencil = 0, resumes = 0;
+        };
+        static std::map<std::tuple<u32, u32, u32, u32, bool>, LoadEntry> loads;
+        static auto window = std::chrono::steady_clock::now();
+        const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        u32 color = 0;
+        for (u32 c = 0; c < state.num_color_attachments; ++c) {
+            color += state.color_attachments[c].image_view && !state.color_attachments[c].is_clear;
+        }
+        const auto& d = state.depth_stencil_attachment;
+        const u32 depth = d.has_depth && !d.depth_clear && !d.clear_value[2];
+        const u32 stencil = d.has_stencil && !d.stencil_clear;
+        const bool resume = scheduler.WillResume(state);
+        if (color + depth + stencil) {
+            auto& e = loads[{ps ? u32(ps->pgm_hash) : 0u, vs ? u32(vs->pgm_hash) : 0u, state.width,
+                             state.height, resume}];
+            ++e.passes;
+            e.color += color;
+            e.depth += depth;
+            e.stencil += stencil;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - window >= std::chrono::seconds(10)) {
+            const double frames = std::chrono::duration<double>(now - window).count(); // seconds
+            std::vector<std::pair<u64, std::tuple<u32, u32, u32, u32, bool>>> order;
+            u64 total = 0;
+            for (const auto& [k, e] : loads) {
+                const u64 n = e.color + e.depth + e.stencil;
+                order.push_back({n, k});
+                total += n;
+            }
+            std::sort(order.rbegin(), order.rend());
+            std::printf("Load report: %.1f loads/s over %.1f s (ps, vs, size, resume: passes, "
+                        "color, depth, stencil per second; divide by the FPS for per frame)\n",
+                        double(total) / frames, frames);
+            for (size_t i = 0; i < order.size() && i < 40; ++i) {
+                const auto& [ps_hash, vs_hash, w, h, res] = order[i].second;
+                const auto& e = loads[order[i].second];
+                std::printf("  ps %08x vs %08x %ux%u %s: %.1f passes, %.1f color, %.1f depth, "
+                            "%.1f stencil\n",
+                            ps_hash, vs_hash, w, h, res ? "resume" : "new", double(e.passes) / frames,
+                            double(e.color) / frames, double(e.depth) / frames,
+                            double(e.stencil) / frames);
+            }
+            loads.clear();
+            window = now;
+        }
+    }
     // g2-arm64 experiment: BB_REDIRECT_PS=<hash>: that pixel shader's draws render into a
     // scratch 1920x1080 RGBA8 image of their own instead of their first color target.
     static const u32 redirect_ps = [] {
@@ -2718,7 +2907,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }();
     const auto* draw_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
-    const bool no_draw = no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps;
+    const bool no_draw =
+        replaced_draw || (no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
@@ -3169,6 +3359,32 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     if (SkipShader(cs.pgm_hash)) {
+        return;
+    }
+    // bbport: a dispatch replaced by a clear of the images it writes (FillValue, the live debug
+    // file's "white"/"black").
+    const float cs_fill = FillValue(cs.pgm_hash);
+    if (cs_fill == -2.0f) {
+        return; // an effect that is off (EffectReplacement)
+    }
+    if (const float fill = cs_fill; fill >= 0.0f) {
+        scheduler.EndRendering();
+        for (const auto& desc : cs.images) {
+            if (!desc.is_written) {
+                continue;
+            }
+            const auto tsharp = desc.GetSharp(cs);
+            if (!tsharp.Address()) {
+                continue;
+            }
+            VideoCore::TextureCache::ImageDesc image_desc(tsharp, desc);
+            const auto image_id = texture_cache.FindImage(image_desc);
+            texture_cache.FindTexture(image_id, image_desc);
+            auto& image = texture_cache.GetImage(image_id);
+            vk::ClearValue value{};
+            value.color.float32 = std::array<float, 4>{fill, fill, fill, fill};
+            runtime.ClearImage(&image, image_desc.view_info.range, value);
+        }
         return;
     }
     // AppendRunShader: this dispatch continues a run when the previous recorded work was a

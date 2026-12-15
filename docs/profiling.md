@@ -258,3 +258,21 @@ draw writes depth everywhere (test "always", writes on, no stencil or depth boun
 still loaded. Marked in the depth attachment's otherwise unused `clear_value[2]`. Check mode clears
 that depth to 0: no change in the picture. Museum, PC: 12.1 loads a frame skipped (10.3 color,
 1.8 depth), loads 191.5 -> 182.5.
+
+## Effect switches in Uncharted 3 (2026-12-15)
+
+The ini/launcher/menu effect switches only drove Bloodborne patches (`patches/Bloodborne.xml`): in
+Uncharted they did nothing. The renderer now switches three live (`EffectReplacement`,
+vk_rasterizer.cpp), found on the PC by replacing passes with clears (live debug file
+`BB_SHADER_DEBUG_FILE`: `white <hash>` / `black <hash>`, `uncharted-work/pc-skiptest.sh`):
+
+| Switch | Passes | Off |
+|---|---|---|
+| `effect_ssao` | cs a0b87e41 (computes), 99086cd4 / 302d11fa (blur), 71c040c9 / 006d71bb (filter over frames); RGBA8 full size | each image cleared to white (the lighting reads an intermediate one too) |
+| `effect_dof` | ps d05ebf63: per-pixel blur amount, R8 full size | cleared to black |
+| `effect_dynamic_shadows` | the sun's 2048x2048 shadow map (depth only) | not drawn, cleared to the near plane: everything in the sun's shadow (to the far plane the sun lit the inside of the museum); outdoors no direct sun |
+
+Museum, PC 1440p: GPU 8.55 -> 8.26 ms a frame, passes 104 -> 97, loads 180 -> 169. Motion blur: the
+game's own Options > Display > Motion Blur (Off / Object / Object and Camera). Chromatic aberration
+and the game's AA: not found as passes of their own yet. `BB_LOAD_REPORT=1` prints which passes
+load their targets (every 10 s).
