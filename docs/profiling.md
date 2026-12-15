@@ -317,3 +317,14 @@ way; buffer-only barriers 2.6.
   read-only draws and depth sampling. The barrier tracker is per image, not per aspect: the
   stencil writes then made depth sampling a read-after-write barrier (resumes 11.7 -> 14.9).
   Needs aspect-aware tracking.
+
+## Wasted stores (2026-12-15)
+
+`BB_STORE_REPORT=1` (vk_runtime.cpp StoreTrackPass): each stored attachment is a pending guest
+memory range; a read overlapping it (sampling at the four binding sites, any Transit with a read
+access, a later pass loading it) settles it; a later pass clearing or not loading it counts the
+store as wasted. Ranges, not image objects: render targets, textures of the same memory, aliases
+and mip chains are different objects. U3 museum, PC: ~72 stores a frame, ~3 wasted: 2 of the 3
+stores of the 2048x2048 shadow map (one pass key for all three) and the 640x360 depth copy
+(ps ca8d55a3). Reads through buffer copies (the copy shaders) are not seen, so these may be
+read after all. Not acted on: too few, and a wrong skip shows only on the tiler.

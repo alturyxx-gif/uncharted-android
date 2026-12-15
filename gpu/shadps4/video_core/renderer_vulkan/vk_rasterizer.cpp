@@ -2189,6 +2189,19 @@ static bool JitterFullScreenPass(u64 hash) {
 
 // bbport: BB_SKIP_SHADERS=<hash>,...: draws and dispatches of these pixel/compute shaders
 // are not recorded (diagnostic: which pass of a frame causes a visual problem).
+bool StoreTrackEnabled();         // vk_runtime.cpp
+void StoreTrackRead(u64 begin, u64 end);
+// The guest memory of mip levels [base, base + levels) of an image (BB_STORE_REPORT).
+static std::pair<u64, u64> MipRange(const VideoCore::Image& image, u32 base, u32 levels) {
+    const auto& mips = image.info.mips_layout;
+    const u32 last = std::min<u32>(base + std::max(levels, 1u), image.info.resources.levels) - 1;
+    const u64 addr = image.info.guest_address;
+    if (base > last || last >= mips.size()) {
+        return {addr, addr + image.info.guest_size};
+    }
+    return {addr + mips[base].offset, addr + mips[last].offset + mips[last].size};
+}
+void StoreTrackPass(u64 begin, u64 end, bool overwrite, bool stores, u64 key);
 bool EagerSampleEnabled();        // vk_runtime.cpp
 bool EagerSampleImage(vk::Image image);
 
@@ -2740,6 +2753,32 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 }
             }
             replaced_draw = true;
+        }
+    }
+    // bbport diagnosis: BB_STORE_REPORT=1 (vk_runtime.cpp StoreTrackPass): each attachment of
+    // a pass begun: overwritten (cleared / not loaded) or loaded, and whether it is stored.
+    if (StoreTrackEnabled() && scheduler.WillBeginRendering(state)) {
+        const auto* sps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 ps_key = u64(sps ? u32(sps->pgm_hash) : 0u) << 32;
+        const u64 size_key = u64(state.width & 0x7fff) << 15 | u64(state.height & 0x7fff);
+        for (u32 c = 0; c < state.num_color_attachments; ++c) {
+            const auto& a = state.color_attachments[c];
+            if (!a.image_view || !cb_descs[c].first) {
+                continue;
+            }
+            const auto [b0, b1] = MipRange(texture_cache.GetImage(cb_descs[c].first),
+                                           cb_descs[c].second.view_info.range.base.level, 1);
+            StoreTrackPass(b0, b1, a.is_clear != 0, true, ps_key | size_key);
+        }
+        const auto& d = state.depth_stencil_attachment;
+        if (d.has_depth && db_desc.first) {
+            const bool ro = BbStats::DepthReadOnlyFix() &&
+                            (BbStats::IsReadOnlyDepthLayout(int(d.image_layout)) ||
+                             d.image_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal);
+            const auto [b0, b1] = MipRange(texture_cache.GetImage(db_desc.first),
+                                           db_desc.second.view_info.range.base.level, 1);
+            StoreTrackPass(b0, b1, d.depth_clear || d.clear_value[2] != 0, !ro,
+                           ps_key | 1ull << 30 | size_key);
         }
     }
     // bbport diagnosis: BB_LOAD_REPORT=1: which passes load their targets. Per pass begun: the
@@ -5329,6 +5368,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
                 if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
                     image.usage.texture = 1u;
+                    if (StoreTrackEnabled()) StoreTrackRead(MipRange(image, desc.view_info.range.base.level, desc.view_info.range.extent.levels).first, MipRange(image, desc.view_info.range.base.level, desc.view_info.range.extent.levels).second); // a sampled read
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
                     if (set_ok && binding_index < resolved.size()) {
                         resolved[binding_index] = {image_id, proxy->view, image.backing,
@@ -5409,6 +5449,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 // bbport: the display pass reads the upscaled frame (scaled presets).
                 upscaler->RedirectSampled(image_id, image_view.info, view, layout);
             }
+            if (StoreTrackEnabled()) StoreTrackRead(MipRange(image, desc.view_info.range.base.level, desc.view_info.range.extent.levels).first, MipRange(image, desc.view_info.range.base.level, desc.view_info.range.extent.levels).second); // a sampled read
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
             if (set_ok && binding_index < resolved.size()) {
                 resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
@@ -5568,6 +5609,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         bound_images.emplace_back(entry.id);
         image.usage.texture = 1u;
         if (entry.proxy) {
+            if (StoreTrackEnabled()) StoreTrackRead(MipRange(image, entry.range.base.level, entry.range.extent.levels).first, MipRange(image, entry.range.base.level, entry.range.extent.levels).second); // a sampled read
             image_infos.emplace_back(VK_NULL_HANDLE, entry.view,
                                      scene_targets->PrepareSample(image, entry.range.base.level));
             ++proxy_samples;
@@ -5581,6 +5623,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
         barrier |= runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
                                    vk::AccessFlagBits2::eShaderRead, entry.range);
+        if (StoreTrackEnabled()) StoreTrackRead(MipRange(image, entry.range.base.level, entry.range.extent.levels).first, MipRange(image, entry.range.base.level, entry.range.extent.levels).second); // a sampled read
         image_infos.emplace_back(VK_NULL_HANDLE, entry.view, image.backing->state.layout);
     }
     (void)first_image_idx;

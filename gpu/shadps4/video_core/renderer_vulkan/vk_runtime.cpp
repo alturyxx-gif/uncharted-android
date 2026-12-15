@@ -3,6 +3,9 @@
 
 #include "bb_profile.h"
 #include <map>
+#include <algorithm>
+#include <chrono>
+#include <unordered_map>
 #include <mutex>
 #include <atomic>
 #include <cstdio>
@@ -353,9 +356,104 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
                  vk::AccessFlagBits2::eTransferWrite);
 }
 
+// bbport diagnosis: BB_STORE_REPORT=1: render pass stores that nothing reads. A pass storing an
+// attachment leaves it pending; a read of the image (a transition for sampling, copying, any
+// shader read, or a later pass loading it) settles it; a later pass clearing it or overwriting
+// it unread (BB_OVERWRITE_LOADS) counts the store as wasted. Every 10 s: stores/s, wasted/s and
+// the passes (first draw's pixel shader, size, color/depth) with the most wasted.
+namespace {
+std::mutex g_store_mutex;
+// Pending stores as guest memory ranges: a render target, the texture reading the same memory
+// (another image object, an alias, a whole mip chain) and a mip level all overlap or not.
+struct PendingStore {
+    u64 begin, end, key;
+};
+std::vector<PendingStore> g_store_pending;
+std::unordered_map<u64, std::array<u64, 2>> g_store_counts; // key -> stores, wasted
+u64 g_store_reads = 0, g_store_read_hits = 0;
+
+// Removes the pending stores overlapping [begin, end); counts them as wasted when `wasted`.
+u64 SettlePending(u64 begin, u64 end, bool wasted) {
+    u64 n = 0;
+    for (size_t i = 0; i < g_store_pending.size();) {
+        const auto& p = g_store_pending[i];
+        if (p.begin < end && begin < p.end) {
+            if (wasted) {
+                ++g_store_counts[p.key][1];
+            }
+            g_store_pending[i] = g_store_pending.back();
+            g_store_pending.pop_back();
+            ++n;
+        } else {
+            ++i;
+        }
+    }
+    return n;
+}
+} // namespace
+
+bool StoreTrackEnabled() {
+    static const bool on = std::getenv("BB_STORE_REPORT") != nullptr;
+    return on;
+}
+
+// A read of guest memory [begin, end) (sampling, copying, any shader read).
+void StoreTrackRead(u64 begin, u64 end) {
+    std::scoped_lock lk{g_store_mutex};
+    ++g_store_reads;
+    g_store_read_hits += SettlePending(begin, end, false);
+}
+
+// A pass's attachment covering [begin, end): overwritten (cleared or not loaded) or loaded, and
+// whether the pass stores it.
+void StoreTrackPass(u64 begin, u64 end, bool overwrite, bool stores, u64 key) {
+    std::scoped_lock lk{g_store_mutex};
+    SettlePending(begin, end, overwrite);
+    if (stores) {
+        ++g_store_counts[key][0];
+        if (g_store_pending.size() < 4096) {
+            g_store_pending.push_back({begin, end, key});
+        }
+    }
+    static auto window = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - window < std::chrono::seconds(10)) {
+        return;
+    }
+    const double secs = std::chrono::duration<double>(now - window).count();
+    window = now;
+    u64 total = 0, wasted = 0;
+    std::vector<std::pair<u64, u64>> order;
+    for (const auto& [k, c] : g_store_counts) {
+        total += c[0];
+        wasted += c[1];
+        if (c[1]) {
+            order.push_back({c[1], k});
+        }
+    }
+    std::sort(order.rbegin(), order.rend());
+    std::printf("Store report: %.0f stores/s, %.0f wasted/s (stored, then cleared or overwritten "
+                "unread); reads %.0f/s settling %.0f/s; top (ps, size, kind: stores/s, wasted/s):\n",
+                total / secs, wasted / secs, g_store_reads / secs, g_store_read_hits / secs);
+    g_store_reads = g_store_read_hits = 0;
+    for (size_t i = 0; i < order.size() && i < 25; ++i) {
+        const u64 k = order[i].second;
+        const auto& c = g_store_counts[k];
+        std::printf("  ps %08x %ux%u %s: %.1f, %.1f\n", u32(k >> 32), u32(k >> 15) & 0x7fff,
+                    u32(k) & 0x7fff, (k >> 30) & 1 ? "depth" : "color", c[0] / secs, c[1] / secs);
+    }
+    g_store_counts.clear();
+}
+
 bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
+    if (StoreTrackEnabled() &&
+        (dst_access & (vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderSampledRead |
+                       vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eTransferRead |
+                       vk::AccessFlagBits2::eInputAttachmentRead | vk::AccessFlagBits2::eMemoryRead))) {
+        StoreTrackRead(image->info.guest_address, image->info.guest_address + image->info.guest_size);
+    }
     BeforeImageAccess();
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
