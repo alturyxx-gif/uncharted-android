@@ -2202,6 +2202,8 @@ static std::pair<u64, u64> MipRange(const VideoCore::Image& image, u32 base, u32
     return {addr + mips[base].offset, addr + mips[last].offset + mips[last].size};
 }
 void StoreTrackPass(u64 begin, u64 end, bool overwrite, bool stores, u64 key);
+// bbport: the DoF blur amount (ps d05ebf63) was cleared in this game (EffectReplacement).
+static std::atomic<bool> g_dof_amount_cleared{false};
 bool EagerSampleEnabled();        // vk_runtime.cpp
 bool EagerSampleImage(vk::Image image);
 
@@ -2232,13 +2234,22 @@ static float EffectReplacement(u64 hash) {
         return EffectOff("effect_ssao") ? 1.0f : -1.0f;
     // Depth of field: the per-pixel blur amount (R8, full size). Black: nothing blurred.
     case 0xd05ebf63u:
-        return EffectOff("effect_dof") ? 0.0f : -1.0f;
+        if (!EffectOff("effect_dof")) {
+            return -1.0f;
+        }
+        g_dof_amount_cleared.store(true, std::memory_order_relaxed);
+        return 0.0f;
     // Its blurred copy of the scene (half size, RGBA16F): ps 7b9c669b, then blurred by rows
-    // (cs 1c3672c5) and columns (cs 8b10b4cb). Unused with the blur amount black: skipped.
+    // (cs 1c3672c5) and columns (cs 8b10b4cb). Unused with the blur amount black: skipped, but
+    // only once that blur amount was cleared: U2 shares these shaders but computes its blur
+    // amount with another one; skipped there, its distant pixels (the sky) read a never-drawn
+    // black copy.
     case 0x7b9c669bu:
     case 0x1c3672c5u:
     case 0x8b10b4cbu:
-        return EffectOff("effect_dof") ? -2.0f : -1.0f;
+        return EffectOff("effect_dof") && g_dof_amount_cleared.load(std::memory_order_relaxed)
+                   ? -2.0f
+                   : -1.0f;
     // Bloom: the glow added over the picture, a chain of draws (ps b1032a3f) from 640x360 down
     // to 2x2. Black: nothing added.
     case 0xb1032a3fu:
