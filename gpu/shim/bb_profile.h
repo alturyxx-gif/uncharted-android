@@ -93,7 +93,7 @@ enum BbMetric { BBP_METRICS(BBP_ENUM) BBP_count };
 #ifdef __cplusplus
 extern "C" {
 #endif
-#if defined(__ANDROID__) || defined(BBP_TEST)
+#if defined(__ANDROID__) || defined(__linux__) || defined(BBP_TEST)
 extern const int bbp_mode; // 0 off, 1 light, 2 detailed, 3 deep, 4 benchmark
 extern const int bbp_detail; // detailed or deep: subsystem counters, GPU timestamps
 extern const int bbp_deep;   // deep: per-function host call times, per-thread samples
@@ -139,7 +139,7 @@ static inline void bbp_start(void) {}
 static inline void bbp_stop(void) {}
 static inline void bbp_pause(int p) { (void)p; }
 static inline void bbp_mark(const char *t) { (void)t; }
-#define BBP_ADD(key,n) ((void)0)
+#define BBP_ADD(key,n) ((void)sizeof(n)) /* not evaluated: keeps timing variables used */
 #endif
 #ifdef __cplusplus
 }
@@ -161,7 +161,7 @@ struct Event {
     int64_t a[20];
     char label[160];
 };
-#if defined(__ANDROID__) || defined(BBP_TEST)
+#if defined(__ANDROID__) || defined(__linux__) || defined(BBP_TEST)
 void Push(const Event& event);
 uint64_t FlipId(bool advance = false);
 Display Latest();

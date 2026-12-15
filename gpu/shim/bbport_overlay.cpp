@@ -1049,7 +1049,8 @@ bool Visible() {
                            TouchPadActive() || toast_busy || bbp_overlay);
 #else
     return initialized &&
-           (menu_open || text_entry_active || BbSettings::Get().show_fps || toast_busy);
+           (menu_open || text_entry_active || BbSettings::Get().show_fps || toast_busy ||
+            bbp_overlay);
 #endif
 }
 

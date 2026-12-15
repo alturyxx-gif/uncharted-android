@@ -9,7 +9,7 @@
 // BB_PROFILE_CONTROL: a file the writer polls (pause, resume, stop, mark <text>).
 // BB_PROFILE_MAX_MB: the capture's size limit (default 256).
 #include "bb_profile.h"
-#if defined(__ANDROID__) || defined(BBP_TEST)
+#if defined(__ANDROID__) || defined(__linux__) || defined(BBP_TEST)
 #include "bbport_toggles.h"
 #include <algorithm>
 #include <atomic>

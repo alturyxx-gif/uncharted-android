@@ -193,6 +193,9 @@ set(COMMON
 file(GLOB AVPLAYER CONFIGURE_DEPENDS shadps4/core/libraries/avplayer/*.cpp)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
+# The Android touch menu and its controller setup are added below for Android only (the glob
+# would put them into the PC build as well).
+list(FILTER SHIM_SOURCES EXCLUDE REGEX "shim/bbport_(overlay_android|touchpad|padmap)\\.cpp$")
 # Windows: a DLL cannot leave the runtime_* symbols for bb-probe.exe to resolve, so the
 # library is static there and linked into the executable.
 if (WIN32)
