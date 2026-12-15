@@ -18,6 +18,7 @@
 #include "bbport_submit_stats.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_low_latency.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
@@ -518,9 +519,31 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         runtime.FlushBarriers();
     }
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
+    game_width = image_size.width;
+    game_height = image_size.height;
 
+    // The display passes get labels of their own in the GPU profile: unlabelled, their time went to
+    // the game's last pass of the frame (docs/profiling.md). The command buffer is recorded directly
+    // here, so the marks land in order.
+    auto* gpu_profiler = GpuProfiler::Get();
+    if (gpu_profiler && !gpu_profiler->Records(&draw_scheduler)) gpu_profiler = nullptr;
+    if (gpu_profiler) {
+        const u64 key = 0xD15F'5100ull ^ (u64(frame->width) << 32) ^ (u64(image_size.width) << 16) ^
+                        u64(fsr_settings.enable) ^ (u64(fsr_settings.use_rcas) << 1);
+        gpu_profiler->Mark(key, [&] {
+            return fmt::format("display: FSR 1.0 {} {}x{} -> {}x{}",
+                               fsr_settings.enable ? (fsr_settings.use_rcas ? "EASU+RCAS" : "EASU")
+                                                   : "off",
+                               image_size.width, image_size.height, frame->width, frame->height);
+        });
+    }
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
+    if (gpu_profiler) {
+        gpu_profiler->Mark(0xD15F'9900ull ^ (u64(frame->width) << 32) ^ frame->height, [&] {
+            return fmt::format("display: post-process {}x{}", frame->width, frame->height);
+        });
+    }
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
@@ -1208,6 +1231,20 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
         expected_frame_width = static_cast<s32>(height * expected_ratio);
     } else {
         expected_frame_height = static_cast<s32>(width / expected_ratio);
+    }
+    // Without FSR 1.0 the frame stays at the game's size: the post-process pass copies it 1:1 and
+    // the display pass (rotation, or the blit) stretches it to the screen once, with the same
+    // linear filter. A screen-sized frame made the post-process pass shade and store e.g. 2560x1440
+    // for a 960x540 game only to upscale it (GoW3: 0.48 ms a frame on the S25 Ultra for 540p ->
+    // 1080p). BB_FRAME_AT_GAME_SIZE=0: screen-sized as before (A/B).
+    static const bool at_game_size = [] {
+        const char* env = std::getenv("BB_FRAME_AT_GAME_SIZE");
+        return !(env && env[0] == '0');
+    }();
+    if (at_game_size && !fsr_settings.enable && game_width && game_height &&
+        u64(game_width) * game_height < u64(expected_frame_width) * expected_frame_height) {
+        expected_frame_width = game_width;
+        expected_frame_height = game_height;
     }
 }
 

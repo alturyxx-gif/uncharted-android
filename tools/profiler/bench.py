@@ -26,7 +26,7 @@ PRESETS = {
 # Continue (checked on the S25 Ultra with the copied save; adjust with --input for other saves).
 INPUTS = {
     "none": "",
-    "u3-continue": "wait:35 cross wait:4 cross wait:3 cross",
+    "u3-continue": "wait:28 cross wait:6 cross wait:6 cross",
     "u2-continue": "wait:35 cross wait:4 cross wait:3 cross",
     "u1-continue": "wait:35 cross wait:4 cross wait:3 cross",
 }

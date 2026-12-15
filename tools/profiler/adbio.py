@@ -223,8 +223,15 @@ class Device:
         self.shell("echo %s > %s; sleep %.2f; : > %s" % (shlex.quote(tokens), pad, hold_s, pad))
 
     def screenshot(self, local: str) -> None:
+        """The phone's own panel (HWC display 0): with an external display attached, screencap
+        without -d wrote its warning into the PNG."""
+        ids = self.shell("dumpsys SurfaceFlinger --display-id", check=False) or ""
+        disp = ""
+        for line in ids.splitlines():
+            if "HWC display 0" in line and line.startswith("Display "):
+                disp = "-d %s " % line.split()[1]
         with open(local, "wb") as f:
-            f.write(self.exec_out("screencap -p", timeout=30))
+            f.write(self.exec_out("screencap -p %s" % disp, timeout=30))
 
     # -- host-side telemetry ----------------------------------------------------
     TELEMETRY_CMD = (

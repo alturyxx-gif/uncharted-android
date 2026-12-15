@@ -1275,6 +1275,12 @@ public class Launcher extends Activity {
             // 2026-11-18), so U3 only. More environment overrides.
             if (u3 && !envNames("BB_EARLY_SUBMIT"))
                 env[i] += "BB_EARLY_SUBMIT=1\n";
+            // U3's skinning (cs 0c936dd6, ~93 one-workgroup dispatches a frame) in batches: 0.27
+            // against ~0.75 ms of GPU a frame on the G2 (patch 0172), opt-in there because the
+            // G2's frame did not move; the S25 Ultra is GPU-bound (docs/profiling.md). More
+            // environment overrides.
+            if (u3 && !envNames("BB_SKIN_BATCH_U3"))
+                env[i] += "BB_SKIN_BATCH_U3=1\n";
         }
         StringBuilder e = new StringBuilder();
         e.append("# Written by the launcher on every start; edit the settings there.\n");

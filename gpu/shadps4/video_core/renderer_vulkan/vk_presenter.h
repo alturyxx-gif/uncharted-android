@@ -142,6 +142,9 @@ private:
     float expected_ratio{1920.0 / 1080.0f};
     u32 expected_frame_width{1920};
     u32 expected_frame_height{1080};
+    /// The game's last display buffer size: without FSR 1.0 the frame takes it (no upscale here).
+    u32 game_width{0};
+    u32 game_height{0};
 
     Frontend::WindowSDL& window;
     Instance instance;
