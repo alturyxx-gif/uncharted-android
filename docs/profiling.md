@@ -296,3 +296,7 @@ three renderer threads, U3 museum, 1440p, 5 s:
 - Recorder thread (bb:VkRecorder): two thirds of its samples are its wait loop; on the phone that
   loop idles in WFE (low power), on the PC it spins. The rest is the Vulkan driver's recording.
 - MovieDecodeThread exists only while a movie plays (the menu); it is not a gameplay cost.
+- Skin batcher binding (2026-12-15): AddSkinJob's BindResources skips the image copy / metadata
+  clear / image clear checks (`BB_SKIN_FAST_BIND=0`: as before). PC call graphs, draw recording
+  thread: AddSkinJob 13.3% -> 12.5%, IsComputeMetaClear 1.6% -> 0.3%. The rest of its binding is
+  ObtainBuffer (finding and synchronising the buffers), which the batch needs.

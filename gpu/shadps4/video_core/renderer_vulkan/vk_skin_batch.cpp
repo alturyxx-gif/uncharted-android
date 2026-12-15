@@ -726,7 +726,16 @@ bool Rasterizer::AddSkinJob(const ComputePipeline* pipeline,
         FlushSkinBatch(SkinBatch::Tick);
     }
 
-    if (!BindResources(pipeline)) {
+    // The skin shaders are no image copies or clears: BindResources skips those checks
+    // (BB_SKIN_FAST_BIND=0: as before, for A/B).
+    static const bool fast_bind = [] {
+        const char* env = std::getenv("BB_SKIN_FAST_BIND");
+        return !(env && env[0] == '0');
+    }();
+    skip_compute_special_checks = fast_bind;
+    const bool bind_ok = BindResources(pipeline);
+    skip_compute_special_checks = false;
+    if (!bind_ok) {
         return true; // as the regular path: nothing to dispatch
     }
     bound = true;

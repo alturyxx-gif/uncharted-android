@@ -4045,8 +4045,12 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
-    if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
-        IsComputeImageClear(pipeline)) {
+    // bbport: the skin batcher's dispatches (AddSkinJob) are known shaders that are none of
+    // these: it skips the checks, which read every buffer's V# again and look each address up
+    // among the metadata surfaces (~15% of the batcher's time, U3 museum on the PC).
+    if (!skip_compute_special_checks &&
+        (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+         IsComputeImageClear(pipeline))) {
         return false;
     }
 

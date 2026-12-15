@@ -577,6 +577,9 @@ private:
     bool fault_process_pending{};
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+    /// bbport: BindResources leaves out its image copy / metadata clear / image clear checks
+    /// (the skin batcher's known shaders; AddSkinJob sets it around its call).
+    bool skip_compute_special_checks{};
     // bbport (BB_APPEND_RUN=1): back-to-back dispatches of an append shader (308607aa: ~65 a frame,
     // each appending records to one list through a GDS counter) skip the write-after-write
     // barrier on what they write. record_seq counts recorded draws, dispatches, fills and copies.
