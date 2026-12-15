@@ -373,6 +373,15 @@ private:
     /// Copies image memory back to CPU.
     void DownloadImageMemory(ImageId image_id, bool sync = false);
 
+public:
+    /// bbport: the image's GPU contents written into guest memory now (waits for the GPU): the
+    /// CPU tables' check mode (vk_shader_hle.cpp, BB_CPU_TABLES=2) compares against them.
+    void DownloadImageNow(ImageId image_id) {
+        DownloadImageMemory(image_id, true);
+    }
+
+private:
+
     /// Thread function for copying downloaded images out to CPU memory.
     void DownloadedImagesThread(const std::stop_token& token);
 

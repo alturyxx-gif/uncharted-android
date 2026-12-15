@@ -2161,6 +2161,7 @@ static bool SkipShader(u64 hash) {
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
+    ++record_seq; // AppendRunShader
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
@@ -3025,6 +3026,27 @@ void Rasterizer::ReadBackSmallWrittenBuffers() {
     if (copy64.capacity() > copy64_spare.capacity()) copy64_spare.swap(copy64);
 }
 
+// bbport: BB_APPEND_RUN=1: the shaders whose back-to-back dispatches only append to a shared list
+// through a GDS counter (one list per frame, read after the run): no barrier between them for
+// what they write. U3's 308607aa: ~65 dispatches a frame, 1-13 groups each (docs/profiling.md).
+static bool AppendRunShader(u64 hash) {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_APPEND_RUN");
+        return env && env[0] == '1';
+    }();
+    return on && u32(hash) == 0x308607aau;
+}
+
+// bbport diagnosis: BB_TRACE_CS lists the shaders whose barrier causes are printed (first 2000).
+static bool TraceBarrierCause(u64 hash) {
+    static const char* list = std::getenv("BB_TRACE_CS");
+    if (!list) return false;
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "%08x", u32(hash));
+    static std::atomic<u32> printed{0};
+    return std::strstr(list, hex) && printed.fetch_add(1, std::memory_order_relaxed) < 2000;
+}
+
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
     BbStats::dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -3036,6 +3058,21 @@ void Rasterizer::DispatchDirect() {
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline(true);
     if (!pipeline) {
         return;
+    }
+    // bbport diagnosis (BB_TRACE_CS): the stream order of the traced shaders' dispatches, on this
+    // (the command) thread where draws and dispatches are counted: two traced dispatches with no
+    // draw and no other dispatch between them ran back to back.
+    if (static const bool order = std::getenv("BB_TRACE_CS") != nullptr; order) {
+        static std::atomic<u32> ordered{0};
+        const u32 hash = u32(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
+        static const std::string list = std::getenv("BB_TRACE_CS");
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "%08x", hash);
+        if (list.find(hex) != std::string::npos && ordered.fetch_add(1) < 2000) {
+            std::printf("Order cs %08x draws %llu dispatches %llu\n", hash,
+                        (unsigned long long)BbStats::draws.load(std::memory_order_relaxed),
+                        (unsigned long long)BbStats::dispatches.load(std::memory_order_relaxed));
+        }
     }
     if (pipelined) {
         const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
@@ -3075,6 +3112,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (SkipShader(cs.pgm_hash)) {
         return;
     }
+    // AppendRunShader: this dispatch continues a run when the previous recorded work was a
+    // dispatch of the same shader.
+    ++record_seq;
+    append_run = AppendRunShader(cs.pgm_hash) && append_hash == cs.pgm_hash && append_seq + 1 == record_seq;
+    if (AppendRunShader(cs.pgm_hash)) {
+        append_hash = cs.pgm_hash;
+        append_seq = record_seq;
+    } else {
+        append_hash = 0;
+    }
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
         if (auto* profiler = GpuProfiler::Get()) {
@@ -3092,13 +3139,30 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     // bbport diagnosis: BB_TRACE_CS=<hash>: that compute shader's buffers (first 200 dispatches),
     // with the buffer cache's view of them before binding.
-    static const u64 trace_cs = [] {
-        const char* env = std::getenv("BB_TRACE_CS");
-        return env ? std::strtoull(env, nullptr, 16) : 0ull;
+    // bbport diagnosis: BB_TRACE_CS=<hash>[,<hash>...] (up to 8): those compute shaders' buffers
+    // and images (first 200 dispatches each), with the buffer cache's view of them before binding
+    // (written by the GPU? by the CPU?) and, for inputs the GPU did not write, a hash of their first
+    // 64 KiB: whether the data changes from frame to frame (docs/profiling.md: can the work move
+    // to the CPU?).
+    static const std::array<u32, 8> trace_list = [] {
+        std::array<u32, 8> list{};
+        if (const char* env = std::getenv("BB_TRACE_CS")) {
+            size_t n = 0;
+            for (const char* p = env; *p && n < list.size();) {
+                char* end = nullptr;
+                const auto v = std::strtoull(p, &end, 16);
+                if (end == p) break;
+                list[n++] = u32(v);
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
+        return list;
     }();
-    if (trace_cs && u32(cs.pgm_hash) == u32(trace_cs)) {
-        static std::atomic<u32> traced{0};
-        if (traced.load() == 0) {
+    static std::array<std::atomic<u32>, 8> traced{};
+    for (size_t t = 0; t < trace_list.size() && trace_list[t]; ++t) {
+        if (u32(cs.pgm_hash) != trace_list[t]) continue;
+        const u32 n = traced[t].fetch_add(1);
+        if (n == 0) {
             std::printf("Trace cs %08x: workgroup %ux%ux%u, LDS %u bytes, subgroup %u; lane id %d, "
                         "shuffle %d, ballot %d, quad %d, readconst %d, dma %d\n",
                         u32(cs.pgm_hash), cs_program.num_thread_x.full, cs_program.num_thread_y.full,
@@ -3107,22 +3171,35 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                         int(cs.uses_group_ballot), int(cs.uses_group_quad), int(cs.has_readconst),
                         int(cs.uses_dma));
         }
-        if (traced.fetch_add(1) < 200) {
-            for (u32 i = 0; i < cs.buffers.size(); ++i) {
-                const auto& desc = cs.buffers[i];
-                if (desc.IsSpecial()) continue;
-                const auto sharp = desc.GetSharp(cs);
-                std::printf("Trace cs %08x buffer %u: %#llx size %u stride %u written %d gpu %d "
-                            "cpu %d\n",
-                            u32(cs.pgm_hash), i,
-                            static_cast<unsigned long long>(sharp.base_address),
-                            u32(sharp.GetSize()), u32(sharp.GetStride()), int(desc.is_written),
-                            int(buffer_cache.IsRegionGpuModified(sharp.base_address,
-                                                                 sharp.GetSize())),
-                            int(buffer_cache.IsRegionCpuModified(sharp.base_address,
-                                                                 sharp.GetSize())));
+        if (n >= 200) break;
+        std::printf("Trace cs %08x dispatch %u: %ux%ux%u groups, frame %llu\n", u32(cs.pgm_hash), n,
+                    cs_program.dim_x, cs_program.dim_y, cs_program.dim_z,
+                    (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed));
+        for (u32 i = 0; i < cs.buffers.size(); ++i) {
+            const auto& desc = cs.buffers[i];
+            if (desc.IsSpecial()) continue;
+            const auto sharp = desc.GetSharp(cs);
+            const bool gpu = buffer_cache.IsRegionGpuModified(sharp.base_address, sharp.GetSize());
+            const bool cpu = buffer_cache.IsRegionCpuModified(sharp.base_address, sharp.GetSize());
+            unsigned long long hash = 0;
+            if (!desc.is_written && !gpu && sharp.base_address && sharp.GetSize()) {
+                hash = XXH3_64bits(reinterpret_cast<const void*>(sharp.base_address),
+                                   std::min<size_t>(sharp.GetSize(), 64 * 1024));
             }
+            std::printf("Trace cs %08x buffer %u: %#llx size %u stride %u written %d gpu %d "
+                        "cpu %d hash %016llx\n",
+                        u32(cs.pgm_hash), i, static_cast<unsigned long long>(sharp.base_address),
+                        u32(sharp.GetSize()), u32(sharp.GetStride()), int(desc.is_written), int(gpu),
+                        int(cpu), hash);
         }
+        for (u32 i = 0; i < cs.images.size(); ++i) {
+            const auto image = cs.images[i].GetSharp(cs);
+            std::printf("Trace cs %08x image %u: %#llx %ux%u dfmt %u nfmt %u %s%s\n", u32(cs.pgm_hash), i,
+                        static_cast<unsigned long long>(u64(image.base_address) << 8), u32(image.width) + 1,
+                        u32(image.height) + 1, u32(image.GetDataFmt()), u32(image.GetNumberFmt()),
+                        cs.images[i].is_written ? "written" : "read", cs.images[i].is_depth ? " depth" : "");
+        }
+        break;
     }
 
     bool skin_bound = false;
@@ -4336,7 +4413,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
                 buffer_infos.emplace_back(gds_buf->Handle(), 0, gds_buf->SizeBytes());
-                needs_barrier |= runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes());
+                const bool conflict = !(append_run && stage.sw_stage == Shader::SwStage::Compute) &&
+                                      runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes());
+                needs_barrier |= conflict;
+                if (conflict && TraceBarrierCause(stage.pgm_hash)) {
+                    std::printf("Barrier cs %08x: GDS\n", u32(stage.pgm_hash));
+                }
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.FlatUserData().size() * sizeof(u32);
@@ -4451,8 +4533,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 // The stream buffer holds no GPU writes (UntrackedStreamReads, ResetBindings).
                 if (desc.is_written || BbToggle::Disabled(BbToggle::UntrackedStreamReads) ||
                     buffer != &buffer_cache.GetStreamBuffer()) {
-                    needs_barrier |=
-                        runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+                    // Within an append run the list was written only by the run's previous
+                    // dispatches (atomic appends): no barrier for that (AppendRunShader).
+                    const bool conflict = !(desc.is_written && append_run &&
+                                            stage.sw_stage == Shader::SwStage::Compute) &&
+                                          runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+                    needs_barrier |= conflict;
+                    // bbport diagnosis (BB_TRACE_CS): which bindings of a traced shader need a barrier.
+                    if (conflict && TraceBarrierCause(stage.pgm_hash)) {
+                        std::printf("Barrier cs %08x: binding %u %s %#llx+%llu (stream %d)\n",
+                                    u32(stage.pgm_hash), binding.buffer, desc.is_written ? "written" : "read",
+                                    static_cast<unsigned long long>(vsharp.base_address),
+                                    static_cast<unsigned long long>(size),
+                                    int(buffer == &buffer_cache.GetStreamBuffer()));
+                    }
                 }
                 if (const VAddr watch = WatchedGpuWrite();
                     watch && desc.is_written && vsharp.base_address < watch + 0x1000 &&
@@ -5558,6 +5652,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+    ++record_seq; // AppendRunShader
     DrainDrawPipe();
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -5579,6 +5674,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    ++record_seq; // AppendRunShader
     DrainDrawPipe();
     if (const VAddr watch = WatchedGpuWrite(); watch && !dst_gds && dst < watch + 0x1000 && watch < dst + num_bytes) {
         static std::atomic<u32> reported{0};

@@ -1281,6 +1281,13 @@ public class Launcher extends Activity {
             // environment overrides.
             if (u3 && !envNames("BB_SKIN_BATCH_U3"))
                 env[i] += "BB_SKIN_BATCH_U3=1\n";
+            // U3's tables (cs eb50d1c7, ~8 one-workgroup dispatches a frame) made on the CPU and
+            // its ~30-65 back-to-back append dispatches (cs 308607aa) without barriers between
+            // them: 2.7% and ~0.8% of the GPU time on the S25 Ultra (docs/profiling.md).
+            if (u3 && !envNames("BB_CPU_TABLES"))
+                env[i] += "BB_CPU_TABLES=1\n";
+            if (u3 && !envNames("BB_APPEND_RUN"))
+                env[i] += "BB_APPEND_RUN=1\n";
         }
         StringBuilder e = new StringBuilder();
         e.append("# Written by the launcher on every start; edit the settings there.\n");

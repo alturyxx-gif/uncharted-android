@@ -65,6 +65,7 @@
     X(copy_only) \
     X(readback_batches) \
     X(readback_bytes) \
+    X(cpu_tables) \
     X(submits) \
     X(submit_ns) \
     X(timeline_queries) \

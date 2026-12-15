@@ -15,6 +15,9 @@
 #include "video_core/host_shaders/buffer_multi_copy_comp.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/hle/hle_eb50d1c7_gen.h"
+#include "video_core/texture_cache/texture_cache.h"
+#include "bb_profile.h"
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
@@ -515,11 +518,201 @@ bool ScalarCopyAheadHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& 
     return made;
 }
 
+// bbport: Uncharted 3's compute shader eb50d1c7 runs ~8 times a frame as one workgroup of 512
+// threads: from a 1152-byte block the game's CPU writes, it makes a 512x4 RGBA32F table. On the
+// GPU one workgroup keeps a sliver of the GPU busy (~5% of U3's GPU time). Its math, generated
+// from the shader (hle/hle_eb50d1c7_gen.h, tools/hle/gen_eb50d1c7.py), runs here on the CPU and
+// the table is uploaded into the image the dispatch would have written.
+// BB_CPU_TABLES=1: on. 2: check mode: the GPU still makes the tables; each CPU table is compared
+// with the GPU's at that image's next dispatch (waits for the GPU; first 64 tables) and the
+// difference printed. Inputs the GPU wrote, unexpected formats or partly written columns are
+// left to the GPU.
+static constexpr u64 TABLE_SHADER_HASH = 0xeb50d1c7;
+
+static int CpuTablesMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("BB_CPU_TABLES");
+        return env ? std::atoi(env) : 0;
+    }();
+    return mode;
+}
+
+namespace {
+struct TableCheck {
+    VAddr address = 0;
+    u32 columns = 0;
+    u32 pitch = 0;
+    std::vector<HleGlsl::vec4> texels; // rows 0-3, `columns` each
+};
+} // namespace
+
+static bool ExecuteTableHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
+                            Rasterizer& rasterizer) {
+    const int mode = CpuTablesMode();
+    if (mode <= 0 || info.buffers.size() != 1 || info.images.size() != 1 ||
+        info.buffers[0].is_written || !info.images[0].is_written || cs_program.dim_y != 1 ||
+        cs_program.dim_z != 1) {
+        return false;
+    }
+    const auto input = info.buffers[0].GetSharp(info);
+    const u64 in_size = input.GetSize();
+    if (!input.base_address || in_size < 33 * 4 || in_size > 64_KB) {
+        return false;
+    }
+    auto& buffer_cache = rasterizer.GetBufferCache();
+    if (buffer_cache.IsRangeGpuWritten(input.base_address, in_size) ||
+        rasterizer.PendingGuestWrite(input.base_address, in_size)) {
+        return false;
+    }
+    const auto tsharp = info.images[0].GetSharp(info);
+    VideoCore::TextureCache::ImageDesc desc(tsharp, info.images[0]);
+    if (desc.info.pixel_format != vk::Format::eR32G32B32A32Sfloat || desc.info.size.height < 4 ||
+        desc.info.size.depth != 1 || desc.info.resources.layers != 1 || !desc.info.guest_address) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+            std::printf("CPU tables: unexpected image (format %d, %ux%u): left to the GPU\n",
+                        int(desc.info.pixel_format), desc.info.size.width, desc.info.size.height);
+        }
+        return false;
+    }
+    const u32 words = u32(in_size / 4);
+    std::vector<u32> data(words);
+    Core::Memory::Instance()->CopySparseMemory(input.base_address,
+                                               reinterpret_cast<u8*>(data.data()), words * 4);
+
+    // The columns the shader writes: group*512+local below the image's width.
+    const u32 width = desc.info.size.width;
+    const u32 threads = std::min<u32>(cs_program.dim_x * 512u, width);
+    static thread_local std::vector<HleGlsl::vec4> texels;
+    texels.assign(size_t(threads) * 4, {});
+    u32 columns = 0; // columns 0..columns-1 written in all 4 rows, none after
+    for (u32 x = 0; x < threads; ++x) {
+        HleGlsl::vec4 out[4];
+        bool written[4] = {};
+        HleEb50d1c7::Column(data.data(), words, x / 512u, x % 512u, out, written);
+        const int rows = written[0] + written[1] + written[2] + written[3];
+        if (rows == 4 && columns == x) {
+            for (u32 r = 0; r < 4; ++r) {
+                texels[size_t(r) * threads + x] = out[r];
+            }
+            ++columns;
+        } else if (rows != 0) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) {
+                std::printf("CPU tables: column %u written in %d rows (or after a gap): left to "
+                            "the GPU\n", x, rows);
+            }
+            return false;
+        }
+    }
+
+    auto& texture_cache = rasterizer.GetTextureCache();
+    static std::mutex check_mutex;
+    static std::vector<TableCheck> checks;
+    static u32 checked = 0;
+    if (mode == 2) {
+        // Compare the previous CPU table for this image with what the GPU made of it.
+        std::scoped_lock lk{check_mutex};
+        for (auto it = checks.begin(); it != checks.end(); ++it) {
+            if (it->address != desc.info.guest_address) {
+                continue;
+            }
+            if (checked < 64) {
+                const auto image_id = texture_cache.FindImage(desc);
+                texture_cache.DownloadImageNow(image_id);
+                const u32 pitch = std::max(texture_cache.GetImage(image_id).info.pitch, width);
+                std::vector<float> gpu(size_t(pitch) * 4 * 4);
+                Core::Memory::Instance()->CopySparseMemory(
+                    it->address, reinterpret_cast<u8*>(gpu.data()), gpu.size() * 4);
+                float max_abs = 0, max_rel = 0;
+                u32 exact = 0, total = 0;
+                for (u32 r = 0; r < 4; ++r) {
+                    for (u32 x = 0; x < it->columns; ++x) {
+                        const auto& c = it->texels[size_t(r) * it->columns + x];
+                        const float cv[4] = {c.x, c.y, c.z, c.w};
+                        for (u32 k = 0; k < 4; ++k) {
+                            const float g = gpu[(size_t(r) * pitch + x) * 4 + k];
+                            const float d = std::fabs(g - cv[k]);
+                            exact += std::bit_cast<u32>(g) == std::bit_cast<u32>(cv[k]);
+                            ++total;
+                            if (std::isfinite(d)) {
+                                max_abs = std::max(max_abs, d);
+                                max_rel = std::max(max_rel, d / std::max(std::fabs(g), 1e-6f));
+                            } else if (!(std::isnan(g) && std::isnan(cv[k]))) {
+                                max_abs = INFINITY;
+                            }
+                        }
+                    }
+                }
+                ++checked;
+                std::printf("CPU tables check %u: image %#llx, %u columns: %u of %u values "
+                            "bit-exact, max abs diff %g, max rel diff %g\n",
+                            checked, static_cast<unsigned long long>(it->address), it->columns,
+                            exact, total, max_abs, max_rel);
+            }
+            checks.erase(it);
+            break;
+        }
+        if (checked < 64 && checks.size() < 32) {
+            TableCheck check{desc.info.guest_address, columns, 0, {}};
+            check.texels.resize(size_t(columns) * 4);
+            for (u32 r = 0; r < 4; ++r) {
+                std::copy_n(texels.begin() + size_t(r) * threads, columns,
+                            check.texels.begin() + size_t(r) * columns);
+            }
+            checks.push_back(std::move(check));
+        }
+        return false; // the GPU makes the table
+    }
+    if (columns == 0) {
+        return true; // the shader writes nothing
+    }
+
+    // What the dispatch's storage binding does (FindTexture: GPU-modified, refreshed first),
+    // then the CPU's columns uploaded over it.
+    const auto image_id = texture_cache.FindImage(desc);
+    texture_cache.FindTexture(image_id, desc);
+    auto& image = texture_cache.GetImage(image_id);
+    auto& runtime = rasterizer.GetRuntime();
+    const u64 bytes = u64(columns) * 4 * sizeof(HleGlsl::vec4);
+    const auto staging = runtime.GetStagingPool().Request(bytes, VideoCore::MemoryType::HostUncached, 16);
+    for (u32 r = 0; r < 4; ++r) {
+        std::memcpy(staging.mapped + size_t(r) * columns * sizeof(HleGlsl::vec4),
+                    texels.data() + size_t(r) * threads, size_t(columns) * sizeof(HleGlsl::vec4));
+    }
+    staging.Flush();
+    const vk::BufferImageCopy copy{
+        .bufferOffset = staging.offset,
+        .bufferRowLength = columns,
+        .bufferImageHeight = 4,
+        .imageSubresource{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {columns, 4, 1},
+    };
+    runtime.UploadImage(&image, staging.buffer, std::span{&copy, 1});
+    image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    BBP_ADD(cpu_tables, 1);
+
+    static std::atomic<u32> count{0};
+    if (count.fetch_add(1, std::memory_order_relaxed) == 0) {
+        std::printf("CPU tables: on (first table at %#llx, %u columns, %u-word input)\n",
+                    static_cast<unsigned long long>(desc.info.guest_address), columns, words);
+    }
+    return true;
+}
+
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
     switch (info.pgm_hash) {
     case COPY_SHADER_HASH:
         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);
+    case TABLE_SHADER_HASH:
+        return ExecuteTableHLE(info, cs_program, rasterizer);
     case SCALAR_COPY_SHADER_HASH:
         return ExecuteScalarCopyHLE(info, cs_program, rasterizer, 1);
     case SCALAR_COPY64_SHADER_HASH:

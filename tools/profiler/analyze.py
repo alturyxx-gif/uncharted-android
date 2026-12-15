@@ -22,6 +22,7 @@ KEY_COUNTERS = {
     "attachment_stores": "attachment stores", "attachment_clears": "attachment clears",
     "pipeline_compiles": "pipeline compiles", "readback_batches": "readback batches",
     "readback_bytes": "readback bytes", "buffer_upload_bytes": "buffer upload bytes",
+    "cpu_tables": "tables made on the CPU (eb50d1c7)",
     "image_upload_bytes": "image upload bytes", "tracker_faults": "write faults (tracker)",
     "tex_invalidations": "texture invalidations", "buf_invalidations": "buffer invalidations",
     "hle_calls": "host calls", "jit_blocks": "JIT blocks", "fiber_switches": "fiber switches",
