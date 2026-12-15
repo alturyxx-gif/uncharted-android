@@ -163,7 +163,17 @@ class Device:
         """Sets the profiler's lines in the app's env.txt (between markers; the rest is kept).
         The launcher rewrites env.txt when its Play is used: then its own profiler settings count."""
         path = self.files + "/env.txt"
-        cur = self.shell("cat %s 2>/dev/null" % path, check=False) or ""
+        # Read it twice if needed: an empty read over a flaky (wireless) adb link once made this
+        # write only its own lines over the launcher's whole environment.
+        size = self.size(path)
+        cur = ""
+        for _ in range(3):
+            cur = self.shell("cat %s" % path, check=False) or ""
+            if size is None or len(cur.encode()) >= size * 0.9:
+                break
+            time.sleep(1)
+        else:
+            raise AdbError("could not read %s (%s bytes) reliably: not rewriting it" % (path, size))
         lines, skip = [], False
         for line in cur.splitlines():
             if line.strip() == ENV_BEGIN:
@@ -223,7 +233,8 @@ class Device:
         "cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null || echo -; "
         "for z in /sys/class/thermal/thermal_zone*; do "
         "echo \"$(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)\"; done; "
-        "echo CPUFREQ; cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq 2>/dev/null"
+        "echo CPUFREQ; cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq 2>/dev/null; "
+        "echo BRIGHTNESS; settings get system screen_brightness 2>/dev/null"
     )
 
     def telemetry(self) -> dict:
@@ -275,7 +286,13 @@ def parse_telemetry(out: str) -> dict:
         r["skin_max_c"] = max(skin)
     if batt is not None:
         r["battery_zone_c"] = batt
-    freqs = [int(x) for x in lines[i + 1:] if x.strip().isdigit()]
+    tail = lines[i + 1:]
+    if "BRIGHTNESS" in [x.strip() for x in tail]:
+        b = [x.strip() for x in tail].index("BRIGHTNESS")
+        if b + 1 < len(tail) and tail[b + 1].strip().isdigit():
+            r["screen_brightness"] = int(tail[b + 1].strip())  # the screen is part of battery drain
+        tail = tail[:b]
+    freqs = [int(x) for x in tail if x.strip().isdigit()]
     if freqs:
         r["cpu_khz"] = freqs
     return r

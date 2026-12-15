@@ -317,6 +317,8 @@ def cmd_launch(args):
     dev = dev_from(args)
     dev.stop_app()
     time.sleep(1)
+    # The previous run's name would make record/live attach to the old capture.
+    dev.shell("rm -f %s/latest.txt" % dev.profiles, check=False)
     dev.launch(args.game)
     print("started %s (%s)" % (args.game, dev.package))
     if args.input:

@@ -1007,6 +1007,56 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
+namespace {
+// Profiling (detailed, deep): the image barriers flushed while a render pass was open, by layout
+// change and whether the image was written before (a write needs the barrier; the pass ends for
+// it). Written by the front thread; the writer thread reports once a second.
+struct BreakKind {
+    std::atomic<u32> key{0}; // old layout << 16 | new layout << 1 | src had writes; 0 = empty
+    std::atomic<u64> count{0};
+};
+constexpr size_t kBreakKinds = 64;
+BreakKind g_break_kinds[kBreakKinds];
+std::atomic<u64> g_break_memory_only{0};
+
+void NoteBreakBarrier(const vk::ImageMemoryBarrier2& b) {
+    constexpr auto writes = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+                            vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eMemoryWrite |
+                            vk::AccessFlagBits2::eColorAttachmentWrite |
+                            vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+    const u32 key = (u32(b.oldLayout) & 0x7fff) << 16 | (u32(b.newLayout) & 0x7fff) << 1 |
+                    u32(bool(b.srcAccessMask & writes)) | 0x80000000u;
+    for (size_t i = 0, h = (key * 2654435761u) % kBreakKinds; i < kBreakKinds; ++i, h = (h + 1) % kBreakKinds) {
+        u32 cur = g_break_kinds[h].key.load(std::memory_order_relaxed);
+        if (cur == 0) {
+            g_break_kinds[h].key.store(key, std::memory_order_relaxed);
+            cur = key;
+        }
+        if (cur == key) {
+            g_break_kinds[h].count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void BreakReport(void* file, uint64_t now) {
+    FILE* f = static_cast<FILE*>(file);
+    std::fprintf(f, "{\"type\":\"pass_break_barriers\",\"ns\":%llu,\"memory_only\":%llu,\"kinds\":[",
+                 (unsigned long long)now, (unsigned long long)g_break_memory_only.load(std::memory_order_relaxed));
+    bool first = true;
+    for (auto& k : g_break_kinds) {
+        const u32 key = k.key.load(std::memory_order_relaxed);
+        if (!key) continue;
+        std::fprintf(f, "%s{\"old\":\"%s\",\"new\":\"%s\",\"after_write\":%d,\"count\":%llu}", first ? "" : ",",
+                     vk::to_string(vk::ImageLayout((key >> 16) & 0x7fff)).c_str(),
+                     vk::to_string(vk::ImageLayout((key >> 1) & 0x7fff)).c_str(), int(key & 1),
+                     (unsigned long long)k.count.load(std::memory_order_relaxed));
+        first = false;
+    }
+    std::fputs("]}\n", f);
+}
+} // namespace
+
 void Runtime::FlushBarriers() {
     BeforeImageAccess();
     vk::DependencyInfo dep_info{};
@@ -1026,6 +1076,16 @@ void Runtime::FlushBarriers() {
 
     BBP_ADD(barriers, 1);
     BBP_ADD(image_barriers, dep_info.imageMemoryBarrierCount);
+    if (bbp_detail && scheduler.IsRendering()) {
+        static const bool registered = (bbp_add_reporter(BreakReport), true);
+        (void)registered;
+        if (!dep_info.imageMemoryBarrierCount) {
+            g_break_memory_only.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (const auto& b : image_barriers) {
+            NoteBreakBarrier(b);
+        }
+    }
     if (!dep_info.imageMemoryBarrierCount && scheduler.IsRendering()) {
         ++buffer_pass_breaks;
         BBP_ADD(buffer_breaks, 1);

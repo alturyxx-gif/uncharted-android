@@ -39,6 +39,7 @@ class Capture:
     hle: list = field(default_factory=list)           # top host functions (deep)
     fex: list = field(default_factory=list)           # FEX code cache faults (detailed+)
     pass_resumes: list = field(default_factory=list)  # code that ended passes resumed right after (detailed+)
+    pass_break_barriers: list = field(default_factory=list)  # barriers flushed inside a pass, by kind
     host: list = field(default_factory=list)          # host.jsonl: telemetry read over adb
     end: dict | None = None                           # "end" line: why the recording stopped
     bad_lines: int = 0
@@ -121,6 +122,8 @@ def add_event(cap: Capture, obj: dict) -> None:
         cap.fex.append(obj)
     elif t == "pass_resumes":
         cap.pass_resumes.append(obj)
+    elif t == "pass_break_barriers":
+        cap.pass_break_barriers.append(obj)
     elif t == "host":
         cap.host.append(obj)
     elif t == "end":
