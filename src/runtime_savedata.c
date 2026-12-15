@@ -173,7 +173,11 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     /* The mount point must exist in the file layer before the game is told it is mounted. */
     if (runtime_file_mount(point,host)) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
     if (!exists && (make_dirs(host) || make_dirs(meta))) {
-        runtime_file_unmount(point); pthread_mutex_unlock(&lock); return ERR_INTERNAL;
+        /* Seen when the save folder was made by another user (adb shell) without group write. */
+        const int e=errno;
+        runtime_file_unmount(point); pthread_mutex_unlock(&lock);
+        printf("Runtime: save data '%s' not created: %s (%s)\n",dir->data,strerror(e),host);
+        return ERR_INTERNAL;
     }
     if (!exists) { Param empty={0}; write_param(meta,&empty); }
     slots[slot].used=1;
