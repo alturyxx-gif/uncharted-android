@@ -237,7 +237,10 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     const vk::RenderingAttachmentInfo depth_attachment = {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
-        .loadOp = db.depth_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
+        // clear_value[2]: the pass's first draw writes all of the depth (BB_OVERWRITE_LOADS).
+        .loadOp = db.depth_clear       ? vk::AttachmentLoadOp::eClear
+                  : db.clear_value[2] ? vk::AttachmentLoadOp::eDontCare
+                                      : vk::AttachmentLoadOp::eLoad,
         .storeOp = depth_ro && !db.depth_clear ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
         .clearValue =
             vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
@@ -255,7 +258,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (bbp_detail) {
         u64 stores = db.has_depth + db.has_stencil;
         u64 clears = (db.has_depth && db.depth_clear) + (db.has_stencil && db.stencil_clear);
-        u64 overwrites = 0;
+        u64 overwrites = db.has_depth && !db.depth_clear && db.clear_value[2];
         const u64 skipped_stores = (db.has_depth && depth_attachment.storeOp == vk::AttachmentStoreOp::eNone) +
                                    (db.has_stencil && stencil_attachment.storeOp == vk::AttachmentStoreOp::eNone);
         for (u32 i = 0; i < render_state.num_color_attachments; ++i) {

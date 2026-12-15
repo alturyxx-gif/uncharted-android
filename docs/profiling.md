@@ -253,3 +253,8 @@ color targets it writes without blending and with all channels (`loadOp` DONT_CA
 178 a frame (`attachment_load_none` 10.3). `BB_OVERWRITE_LOADS=2` clears those targets to magenta
 instead: none was left in the picture, so the draws cover their targets (a GPU that keeps
 old contents on DONT_CARE, like NVIDIA, would hide a mistake that the phone's tiler shows).
+Depth (2026-12-15): the same switch also skips loading the depth of a pass whose first full-screen
+draw writes depth everywhere (test "always", writes on, no stencil or depth bounds test); stencil is
+still loaded. Marked in the depth attachment's otherwise unused `clear_value[2]`. Check mode clears
+that depth to 0: no change in the picture. Museum, PC: 12.1 loads a frame skipped (10.3 color,
+1.8 depth), loads 191.5 -> 182.5.

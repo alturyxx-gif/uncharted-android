@@ -2494,24 +2494,24 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             state.color_attachments[0].clear_value = {};
         }
     }
-    // bbport: BB_OVERWRITE_LOADS=1: a pass whose first draw overwrites every pixel of a color
-    // target does not load that target (on a tiling GPU each load is a full-screen read). The
-    // draw: the full-screen vertex shader (f585649d, 3-6 vertices, one instance), a pixel shader
-    // that cannot discard, no depth or stencil test, viewport and scissor over the whole target;
-    // per target: no blending, all four channels written. =2: check mode: those targets are
-    // cleared to magenta instead, so a pixel the draw does not cover shows (on any GPU).
+    // bbport: BB_OVERWRITE_LOADS=1: a pass whose first draw overwrites every pixel of a target
+    // does not load that target (on a tiling GPU each load is a full-screen read). The draw: the
+    // full-screen vertex shader (f585649d, 3-6 vertices, one instance), a pixel shader that
+    // cannot discard, viewport and scissor over the whole target. Color targets: no depth or
+    // stencil test, no blending, all four channels written. Depth (not stencil): depth test
+    // "always" with depth writes, no stencil or depth bounds test. =2: check mode: those targets
+    // are cleared instead (color magenta, depth 0), so a pixel the draw does not cover shows.
     static const int overwrite_loads = [] {
         const char* env = std::getenv("BB_OVERWRITE_LOADS");
         return env ? std::atoi(env) : 0;
     }();
-    if (overwrite_loads > 0 && state.num_color_attachments > 0 && scheduler.WillBeginRendering(state)) {
+    if (overwrite_loads > 0 && scheduler.WillBeginRendering(state)) {
         const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const auto& regs = Regs();
         const auto& ds = scheduler.GetDynamicState();
         bool full = vs && u32(vs->pgm_hash) == 0xf585649du && ps && !ps->has_discard &&
-                    !regs.depth_shader_control.kill_enable && !regs.depth_control.depth_enable &&
-                    !regs.depth_control.stencil_enable && regs.num_indices >= 3 &&
+                    !regs.depth_shader_control.kill_enable && regs.num_indices >= 3 &&
                     regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1 &&
                     !ds.viewports.empty() && !ds.scissors.empty();
         if (full) {
@@ -2523,7 +2523,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                    s64(sc.offset.x) + sc.extent.width >= state.width &&
                    s64(sc.offset.y) + sc.extent.height >= state.height;
         }
-        for (u32 c = 0; full && c < state.num_color_attachments; ++c) {
+        const auto& dc = regs.depth_control;
+        const bool color_full = full && !dc.depth_enable && !dc.stencil_enable;
+        for (u32 c = 0; color_full && c < state.num_color_attachments; ++c) {
             auto& a = state.color_attachments[c];
             if (!a.image_view || a.is_clear || regs.blend_control[c].enable ||
                 ((regs.color_target_mask.raw >> (4 * c)) & 0xfu) != 0xfu) {
@@ -2535,6 +2537,19 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                  std::bit_cast<u32>(1.0f)};
             } else {
                 a.is_clear = 2;
+            }
+        }
+        // The depth attachment marks "contents not needed" in clear_value[2], unused otherwise
+        // ([0] depth and [1] stencil clear values; vk_scheduler.cpp).
+        auto& d = state.depth_stencil_attachment;
+        if (full && d.has_depth && !d.depth_clear && dc.depth_enable && dc.depth_write_enable &&
+            dc.depth_func == AmdGpu::CompareFunc::Always && !dc.stencil_enable &&
+            !dc.depth_bounds_enable) {
+            if (overwrite_loads == 2) {
+                d.depth_clear = true;
+                d.clear_value[0] = 0u;
+            } else {
+                d.clear_value[2] = 1u;
             }
         }
     }
