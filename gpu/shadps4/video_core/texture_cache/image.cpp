@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bb_profile.h"
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <cstdlib>
@@ -305,6 +306,23 @@ ImageView& Image::FindView(const ImageViewInfo& view_info, bool ensure_guest_sam
     return (*slot_image_views)[view_id];
 }
 
+namespace {
+constexpr vk::AccessFlags2 AllWrites =
+    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+    vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eMemoryWrite |
+    vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+    vk::AccessFlagBits2::eHostWrite;
+
+/// Reads after reads in one layout need no barrier: the new reader joins the state (stages and
+/// access), so the next write still waits for every reader (BbStats::DepthReadOnlyFix).
+bool ReadAfterRead(vk::ImageLayout old_layout, vk::AccessFlags2 old_access, vk::ImageLayout new_layout,
+                   vk::AccessFlags2 new_access) {
+    return BbStats::DepthReadOnlyFix() && old_layout == new_layout &&
+           old_layout != vk::ImageLayout::eUndefined && old_access && new_access &&
+           !(old_access & AllWrites) && !(new_access & AllWrites);
+}
+} // namespace
+
 void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                         vk::PipelineStageFlags2 dst_stage,
                         std::optional<SubresourceRange> subres_range) {
@@ -362,6 +380,14 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                                              vk::AccessFlagBits2::eShaderWrite |
                                              vk::AccessFlagBits2::eMemoryWrite;
                 const bool is_write = static_cast<bool>(state.access_mask & write_flags);
+                if (ReadAfterRead(state.layout, state.access_mask, dst_layout, dst_mask)) {
+                    if ((state.access_mask & dst_mask) != dst_mask || (state.pl_stage & dst_stage) != dst_stage) {
+                        BBP_ADD(rar_barriers_skipped, 1);
+                    }
+                    state.access_mask |= dst_mask;
+                    state.pl_stage |= dst_stage;
+                    continue;
+                }
                 if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
                     barriers.emplace_back(vk::ImageMemoryBarrier2{
                         .srcStageMask = state.pl_stage,
@@ -397,6 +423,14 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                                      vk::AccessFlagBits2::eMemoryWrite;
         const bool is_write = static_cast<bool>(last_state.access_mask & write_flags);
         if (last_state.layout == dst_layout && last_state.access_mask == dst_mask && !is_write) {
+            return;
+        }
+        if (ReadAfterRead(last_state.layout, last_state.access_mask, dst_layout, dst_mask)) {
+            if ((last_state.access_mask & dst_mask) != dst_mask || (last_state.pl_stage & dst_stage) != dst_stage) {
+                BBP_ADD(rar_barriers_skipped, 1);
+            }
+            last_state.access_mask |= dst_mask;
+            last_state.pl_stage |= dst_stage;
             return;
         }
 

@@ -223,11 +223,19 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     }
 
     const auto& db = render_state.depth_stencil_attachment;
+    // Read-only depth (and stencil) layouts: nothing to store (BbStats::DepthReadOnlyFix).
+    const int ds_layout = int(db.image_layout);
+    const bool depth_ro = BbStats::DepthReadOnlyFix() &&
+                          (BbStats::IsReadOnlyDepthLayout(ds_layout) ||
+                           db.image_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal);
+    const bool stencil_ro = BbStats::DepthReadOnlyFix() &&
+                            (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+                             db.image_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal);
     const vk::RenderingAttachmentInfo depth_attachment = {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.depth_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = depth_ro && !db.depth_clear ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
         .clearValue =
             vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{.depth = std::bit_cast<float>(
                                                                           db.clear_value[0])}},
@@ -236,7 +244,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
         .loadOp = db.stencil_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-        .storeOp = vk::AttachmentStoreOp::eStore,
+        .storeOp = stencil_ro && !db.stencil_clear ? vk::AttachmentStoreOp::eNone : vk::AttachmentStoreOp::eStore,
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
@@ -244,13 +252,16 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (bbp_detail) {
         u64 stores = db.has_depth + db.has_stencil;
         u64 clears = (db.has_depth && db.depth_clear) + (db.has_stencil && db.stencil_clear);
+        const u64 skipped_stores = (db.has_depth && depth_attachment.storeOp == vk::AttachmentStoreOp::eNone) +
+                                   (db.has_stencil && stencil_attachment.storeOp == vk::AttachmentStoreOp::eNone);
         for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
             if (color_attachments[i].imageView) {
                 ++stores;
                 clears += render_state.color_attachments[i].is_clear;
             }
         }
-        BBP_ADD(attachment_stores, stores);
+        BBP_ADD(attachment_stores, stores - skipped_stores);
+        BBP_ADD(attachment_store_none, skipped_stores);
         BBP_ADD(attachment_clears, clears);
         BBP_ADD(attachment_loads, stores - clears);
         BBP_ADD(attachment_pixels, (2*stores-clears)*render_state.width*render_state.height*render_state.num_layers);

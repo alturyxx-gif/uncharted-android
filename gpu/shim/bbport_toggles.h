@@ -101,6 +101,26 @@ inline bool Disabled(std::uint64_t bit) {
 } // namespace BbToggle
 
 namespace BbStats {
+/// Read-only depth/stencil attachments (depth not written by the pass) are not stored (storeOp
+/// NONE: their contents do not change, no write-back on a tiler), their state records reads only,
+/// and a read after reads in one layout needs no barrier: draws that sample the depth buffer they
+/// test against no longer end and resume the render pass each time (docs/profiling.md,
+/// pass_break_barriers). BB_DEPTH_RO_FIX=0: as before (A/B).
+inline bool DepthReadOnlyFix() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_DEPTH_RO_FIX");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+inline bool IsReadOnlyDepthLayout(int layout) {
+    // VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL (4), VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL
+    // (1000241001): nothing of the attachment is written.
+    return layout == 4 || layout == 1000241001;
+}
+} // namespace BbStats
+
+namespace BbStats {
 /// Guest writes caught by page protection, and pages currently left unprotected as hot.
 inline std::atomic<std::uint64_t> tracker_faults{0};
 /// Guest writes to pages holding GPU data: the data dropped as dead (BB_DEAD_GPU_FRAMES) or read

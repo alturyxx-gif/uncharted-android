@@ -53,6 +53,8 @@
     X(pass_switches) \
     X(pass_resumes) \
     X(pass_resume_loads) \
+    X(rar_barriers_skipped) \
+    X(attachment_store_none) \
     X(attachment_loads) \
     X(attachment_clears) \
     X(attachment_stores) \

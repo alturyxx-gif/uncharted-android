@@ -4905,7 +4905,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
                         desc.view_info.range);
                 } else {
-                    const auto new_layout = image.info.props.is_depth
+                    // A depth-only image already read-only as the depth target keeps that layout
+                    // (valid for sampling): no layout change and pass break per draw.
+                    const bool keep_depth_ro = image.info.props.is_depth && BbStats::DepthReadOnlyFix() &&
+                                               image.backing->state.layout == vk::ImageLayout::eDepthReadOnlyOptimal;
+                    const auto new_layout = keep_depth_ro ? vk::ImageLayout::eDepthReadOnlyOptimal
+                                            : image.info.props.is_depth
                                                 ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                                 : vk::ImageLayout::eShaderReadOnlyOptimal;
                     // bbport: a depth image sampled while it is this draw's depth target keeps the
@@ -4925,7 +4930,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                                  vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                                  vk::PipelineStageFlagBits2::eLateFragmentTests
                                            : vk::PipelineStageFlags2(vk::PipelineStageFlagBits2::eAllCommands);
-                    const auto access = depth_target
+                    // Read-only as an attachment (storeOp NONE): its pass writes nothing to wait for.
+                    const bool ro_target = depth_target && BbStats::DepthReadOnlyFix() &&
+                                           BbStats::IsReadOnlyDepthLayout(int(image.backing->state.layout));
+                    const auto access = ro_target
+                                            ? vk::AccessFlagBits2::eShaderRead |
+                                                  vk::AccessFlagBits2::eDepthStencilAttachmentRead
+                                        : depth_target
                                             ? vk::AccessFlagBits2::eShaderRead |
                                                   vk::AccessFlagBits2::eDepthStencilAttachmentRead |
                                                   vk::AccessFlagBits2::eDepthStencilAttachmentWrite
@@ -5109,7 +5120,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             ++proxy_samples;
             continue;
         }
-        const auto new_layout = image.info.props.is_depth
+        const bool keep_depth_ro = image.info.props.is_depth && BbStats::DepthReadOnlyFix() &&
+                                   image.backing->state.layout == vk::ImageLayout::eDepthReadOnlyOptimal;
+        const auto new_layout = keep_depth_ro ? vk::ImageLayout::eDepthReadOnlyOptimal
+                                : image.info.props.is_depth
                                     ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
         barrier |= runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
@@ -5363,11 +5377,15 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                     ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
                                 : has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                               : vk::ImageLayout::eDepthReadOnlyOptimal;
+        // A read-only depth target is only read (storeOp NONE, vk_scheduler.cpp): recorded so, a
+        // draw sampling it reads after reads and needs no barrier (BbStats::DepthReadOnlyFix).
+        const bool ro_target = BbStats::DepthReadOnlyFix() && BbStats::IsReadOnlyDepthLayout(int(new_layout));
         if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,
                                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                              vk::PipelineStageFlagBits2::eLateFragmentTests,
-                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                                             vk::AccessFlagBits2::eDepthStencilAttachmentRead,
+                                         ro_target ? vk::AccessFlags2(vk::AccessFlagBits2::eDepthStencilAttachmentRead)
+                                                   : vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                                                         vk::AccessFlagBits2::eDepthStencilAttachmentRead,
                                          desc.view_info.range);
 
         state.width = std::min<u32>(state.width, image.info.size.width);
