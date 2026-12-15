@@ -2648,30 +2648,42 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
-    // bbport: shadows off (effect_dynamic_shadows): the sun's shadow map (2048x2048 depth only,
-    // no stencil) is not drawn but cleared to the near plane: everything is in the sun's shadow.
-    // (Cleared to the far plane nothing would be: the sun then lit the inside of buildings,
-    // U3 museum.) Outdoors this also removes the direct sunlight. BB_SHADOW_CLEAR=1: far.
+    // bbport: shadow switches. Shadow maps are depth-only targets without stencil (D16).
+    // Sun shadows off (effect_sun_shadows): the sun's 2048x2048 cascade map is not drawn but
+    // cleared to the near plane: everything is in the sun's shadow (to the far plane the sun lit
+    // the inside of buildings, U3 museum); outdoors that removes the direct sunlight.
+    // Dynamic light shadows off (effect_dynamic_shadows): the smaller square maps of the
+    // dynamic lights are not drawn but cleared to the far plane: the lights shine, unshadowed.
+    // BB_SHADOW_CLEAR / BB_DYN_SHADOW_CLEAR: the depths they are cleared to (tests).
     // The draws replaced below go the whole way but for the draw command itself (as
     // BB_NO_DRAW_PS): returning early would leave their bindings behind.
     bool replaced_draw = false;
     const bool no_color = std::none_of(
         state.color_attachments.begin(), state.color_attachments.begin() + state.num_color_attachments,
         [](const RenderAttachment& a) { return bool(a.image_view); });
-    if (no_color && state.width == 2048 && state.height == 2048 &&
-        state.depth_stencil_attachment.has_depth && !state.depth_stencil_attachment.has_stencil &&
-        EffectOff("effect_dynamic_shadows")) {
-        static std::atomic<bool> noted{false};
-        if (!noted.exchange(true)) {
-            std::printf("Effects: shadows off: the 2048x2048 shadow map is cleared, not drawn\n");
+    const auto& shadow_ds = state.depth_stencil_attachment;
+    if (no_color && shadow_ds.has_depth && !shadow_ds.has_stencil && state.width == state.height &&
+        state.width >= 256 && state.width <= 2048) {
+        const bool sun = state.width == 2048;
+        if (sun ? EffectOff("effect_sun_shadows") : EffectOff("effect_dynamic_shadows")) {
+            static const float sun_clear = [] {
+                const char* env = std::getenv("BB_SHADOW_CLEAR");
+                return env ? float(std::atof(env)) : 0.0f;
+            }();
+            static const float dyn_clear = [] {
+                const char* env = std::getenv("BB_DYN_SHADOW_CLEAR");
+                return env ? float(std::atof(env)) : 1.0f;
+            }();
+            static std::atomic<u32> noted{0};
+            if (!(noted.fetch_or(sun ? 1u : 2u) & (sun ? 1u : 2u))) {
+                std::printf("Effects: %s shadows off: %ux%u shadow maps cleared, not drawn\n",
+                            sun ? "sun" : "dynamic light", state.width, state.height);
+            }
+            state.depth_stencil_attachment.depth_clear = true;
+            state.depth_stencil_attachment.clear_value[0] =
+                std::bit_cast<u32>(sun ? sun_clear : dyn_clear);
+            replaced_draw = true;
         }
-        state.depth_stencil_attachment.depth_clear = true;
-        static const float shadow_clear = [] {
-            const char* env = std::getenv("BB_SHADOW_CLEAR"); // test: the depth it is cleared to
-            return env ? float(std::atof(env)) : 0.0f;
-        }();
-        state.depth_stencil_attachment.clear_value[0] = std::bit_cast<u32>(shadow_clear);
-        replaced_draw = true;
     }
     // bbport: a pass replaced by a clear of its color targets (FillValue): set up as usual,
     // begun with the clear, the draw command left out.

@@ -270,7 +270,8 @@ vk_rasterizer.cpp), found on the PC by replacing passes with clears (live debug 
 |---|---|---|
 | `effect_ssao` | cs a0b87e41 (computes), 99086cd4 / 302d11fa (blur), 71c040c9 / 006d71bb (filter over frames); RGBA8 full size | each image cleared to white (the lighting reads an intermediate one too) |
 | `effect_dof` | ps d05ebf63: per-pixel blur amount, R8 full size | cleared to black |
-| `effect_dynamic_shadows` | the sun's 2048x2048 shadow map (depth only) | not drawn, cleared to the near plane: everything in the sun's shadow (to the far plane the sun lit the inside of the museum); outdoors no direct sun |
+| `effect_sun_shadows` | the sun's 2048x2048 cascade shadow map (D16, depth only) | not drawn, cleared to the near plane: everything in the sun's shadow (to the far plane the sun lit the inside of the museum); outdoors no direct sun |
+| `effect_dynamic_shadows` | smaller square depth-only shadow maps (256-1024; the museum has one 512x512, drawn once a frame) | not drawn, cleared to the far plane: the dynamic lights shine unshadowed. Unverified in a scene: the museum shows no difference even with that map cleared to the near plane |
 
 Museum, PC 1440p: GPU 8.55 -> 8.26 ms a frame, passes 104 -> 97, loads 180 -> 169. Motion blur: the
 game's own Options > Display > Motion Blur (Off / Object / Object and Camera). Chromatic aberration
