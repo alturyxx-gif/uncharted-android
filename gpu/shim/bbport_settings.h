@@ -31,6 +31,7 @@ struct Effect {
 inline constexpr Effect Effects[] = {
     {"effect_chromatic_aberration", "Chromatic aberration (no effect in Uncharted yet)", true},
     {"effect_dof", "Depth of field (DoF)", true},
+    {"effect_bloom", "Bloom (glow around bright areas)", true},
     {"effect_motion_blur", "Motion blur (Uncharted: use the game's Options > Display)", true},
     {"effect_ssao", "Ambient occlusion (SSAO)", true},
     {"effect_game_aa", "Game's own anti-aliasing (no effect in Uncharted yet)", true},

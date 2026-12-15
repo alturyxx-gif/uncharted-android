@@ -2217,6 +2217,16 @@ static float EffectReplacement(u64 hash) {
     // Depth of field: the per-pixel blur amount (R8, full size). Black: nothing blurred.
     case 0xd05ebf63u:
         return EffectOff("effect_dof") ? 0.0f : -1.0f;
+    // Its blurred copy of the scene (half size, RGBA16F): ps 7b9c669b, then blurred by rows
+    // (cs 1c3672c5) and columns (cs 8b10b4cb). Unused with the blur amount black: skipped.
+    case 0x7b9c669bu:
+    case 0x1c3672c5u:
+    case 0x8b10b4cbu:
+        return EffectOff("effect_dof") ? -2.0f : -1.0f;
+    // Bloom: the glow added over the picture, a chain of draws (ps b1032a3f) from 640x360 down
+    // to 2x2. Black: nothing added.
+    case 0xb1032a3fu:
+        return EffectOff("effect_bloom") ? 0.0f : -1.0f;
     default:
         return -1.0f;
     }
@@ -2632,7 +2642,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         const auto& regs = Regs();
         const auto& ds = scheduler.GetDynamicState();
-        bool full = vs && u32(vs->pgm_hash) == 0xf585649du && ps && !ps->has_discard &&
+        // The full-screen vertex shaders: f585649d (post-processing), 4f38cbc0 (the bloom
+        // chain's down-sampling, 640x360 to 2x2). Checked with =2 (no magenta left).
+        const u32 vs_hash = vs ? u32(vs->pgm_hash) : 0u;
+        bool full = (vs_hash == 0xf585649du || vs_hash == 0x4f38cbc0u) && ps && !ps->has_discard &&
                     !regs.depth_shader_control.kill_enable && regs.num_indices >= 3 &&
                     regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1 &&
                     !ds.viewports.empty() && !ds.scissors.empty();

@@ -247,7 +247,7 @@ stream order and what forces their barriers. The launcher sets both switches for
 The PC (Linux build, `build.sh`) counts render passes, loads and stores with the same code as the
 phone; without `BB_GPU_PROFILE` (its per-shader timing splits passes) U3's museum gives 102 passes a
 frame on the PC against 104 on the phone. `BB_OVERWRITE_LOADS=1`: a pass whose first draw is the
-full-screen vertex shader `f585649d` (3-6 vertices, one instance) with a pixel shader that cannot
+full-screen vertex shader `f585649d` or the bloom chain's `4f38cbc0` (3-6 vertices, one instance) with a pixel shader that cannot
 discard, no depth or stencil test, viewport and scissor over the whole target, does not load the
 color targets it writes without blending and with all channels (`loadOp` DONT_CARE). Loads 190 ->
 178 a frame (`attachment_load_none` 10.3). `BB_OVERWRITE_LOADS=2` clears those targets to magenta
@@ -269,7 +269,8 @@ vk_rasterizer.cpp), found on the PC by replacing passes with clears (live debug 
 | Switch | Passes | Off |
 |---|---|---|
 | `effect_ssao` | cs a0b87e41 (computes), 99086cd4 / 302d11fa (blur), 71c040c9 / 006d71bb (filter over frames); RGBA8 full size | each image cleared to white (the lighting reads an intermediate one too) |
-| `effect_dof` | ps d05ebf63: per-pixel blur amount, R8 full size | cleared to black |
+| `effect_dof` | ps d05ebf63: per-pixel blur amount, R8 full size; its blurred half-size copy of the scene: ps 7b9c669b, cs 1c3672c5 (rows), cs 8b10b4cb (columns) | blur amount cleared to black, the blur passes skipped (unused then: white in their place changed nothing). PC: GPU 8.04 -> 7.77 ms a frame |
+| `effect_bloom` | ps b1032a3f: the glow chain, 640x360 down to 2x2, added over the picture (white there hazes the whole picture) | cleared to black |
 | `effect_sun_shadows` | the sun's 2048x2048 cascade shadow map (D16, depth only) | not drawn, cleared to the near plane: everything in the sun's shadow (to the far plane the sun lit the inside of the museum); outdoors no direct sun |
 | `effect_dynamic_shadows` | smaller square depth-only shadow maps (256-1024; the museum has one 512x512, drawn once a frame) | not drawn, cleared to the far plane: the dynamic lights shine unshadowed. Unverified in a scene: the museum shows no difference even with that map cleared to the near plane |
 
