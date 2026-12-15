@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bb_profile.h"
+#include <map>
+#include <mutex>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -1039,6 +1041,34 @@ void NoteBreakBarrier(const vk::ImageMemoryBarrier2& b) {
     }
 }
 
+// bbport diagnosis: which barriers end a pass that then resumes (the same attachments begin
+// again): FlushBarriers arms the barriers of the break, the scheduler's next BeginRendering
+// counts them when it is a resume (NoteResumeCause) and disarms them either way. Layouts raw.
+struct LastBreak {
+    bool armed = false;
+    bool memory_only = false;
+    u32 count = 0;
+    std::array<std::array<u32, 4>, 8> barriers{}; // old layout, new layout, aspect, after write
+};
+LastBreak g_last_break;
+std::mutex g_resume_mutex;
+std::map<std::array<u32, 4>, u64> g_resume_causes;
+u64 g_resume_memory_only = 0;
+
+void ResumeCauseReport(void* file, uint64_t now) {
+    FILE* f = static_cast<FILE*>(file);
+    std::scoped_lock lk{g_resume_mutex};
+    std::fprintf(f, "{\"type\":\"pass_resume_causes\",\"ns\":%llu,\"memory_only\":%llu,\"barriers\":[",
+                 (unsigned long long)now, (unsigned long long)g_resume_memory_only);
+    bool first = true;
+    for (const auto& [k, n] : g_resume_causes) {
+        std::fprintf(f, "%s{\"old\":%u,\"new\":%u,\"aspect\":%u,\"after_write\":%u,\"count\":%llu}",
+                     first ? "" : ",", k[0], k[1], k[2], k[3], (unsigned long long)n);
+        first = false;
+    }
+    std::fputs("]}\n", f);
+}
+
 void BreakReport(void* file, uint64_t now) {
     FILE* f = static_cast<FILE*>(file);
     std::fprintf(f, "{\"type\":\"pass_break_barriers\",\"ns\":%llu,\"memory_only\":%llu,\"kinds\":[",
@@ -1056,6 +1086,59 @@ void BreakReport(void* file, uint64_t now) {
     std::fputs("]}\n", f);
 }
 } // namespace
+
+// bbport: images that a compute shader wrote (GENERAL) and a draw then sampled in the middle
+// of a render pass: their transition broke the pass, which then resumed (U3 museum: ~3.5 a
+// frame). Learned here; the rasterizer moves them to "sampled" right after the dispatches that
+// write them, outside any pass (EagerSampleImage). BB_EAGER_SAMPLE=0: off.
+namespace {
+std::array<VkImage, 64> g_eager_images{};
+u32 g_eager_count = 0;
+} // namespace
+
+bool EagerSampleEnabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_EAGER_SAMPLE");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+bool EagerSampleImage(vk::Image image) {
+    const VkImage handle = image;
+    for (u32 i = 0; i < g_eager_count; ++i) {
+        if (g_eager_images[i] == handle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void LearnEagerSample(vk::Image image) {
+    if (EagerSampleImage(image) || g_eager_count == g_eager_images.size()) {
+        return;
+    }
+    g_eager_images[g_eager_count++] = image;
+}
+
+// Called by the scheduler at BeginRendering (bbp_detail): `resume` when it reopens the pass that
+// just ended.
+void NoteResumeCause(bool resume) {
+    if (!g_last_break.armed) {
+        return;
+    }
+    g_last_break.armed = false;
+    if (!resume) {
+        return;
+    }
+    std::scoped_lock lk{g_resume_mutex};
+    if (g_last_break.memory_only) {
+        ++g_resume_memory_only;
+    }
+    for (u32 i = 0; i < g_last_break.count; ++i) {
+        ++g_resume_causes[g_last_break.barriers[i]];
+    }
+}
 
 void Runtime::FlushBarriers() {
     BeforeImageAccess();
@@ -1084,6 +1167,31 @@ void Runtime::FlushBarriers() {
         }
         for (const auto& b : image_barriers) {
             NoteBreakBarrier(b);
+        }
+        static const bool resume_registered = (bbp_add_reporter(ResumeCauseReport), true);
+        (void)resume_registered;
+        constexpr auto writes = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+                                vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eMemoryWrite |
+                                vk::AccessFlagBits2::eColorAttachmentWrite |
+                                vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        g_last_break.armed = true;
+        g_last_break.memory_only = dep_info.imageMemoryBarrierCount == 0;
+        g_last_break.count = 0;
+        for (const auto& b : image_barriers) {
+            if (g_last_break.count == g_last_break.barriers.size()) {
+                break;
+            }
+            g_last_break.barriers[g_last_break.count++] = {
+                u32(b.oldLayout), u32(b.newLayout), u32(b.subresourceRange.aspectMask),
+                u32(bool(b.srcAccessMask & writes))};
+        }
+    }
+    if (EagerSampleEnabled() && scheduler.IsRendering()) {
+        for (const auto& b : image_barriers) {
+            if (b.oldLayout == vk::ImageLayout::eGeneral &&
+                b.newLayout == vk::ImageLayout::eShaderReadOnlyOptimal) {
+                LearnEagerSample(b.image);
+            }
         }
     }
     if (!dep_info.imageMemoryBarrierCount && scheduler.IsRendering()) {

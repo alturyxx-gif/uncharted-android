@@ -380,6 +380,7 @@ private:
     void EmitIndexBuffer();
 
     void ResetBindings(bool is_compute);
+    void EagerSampleWritten();
 
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline);

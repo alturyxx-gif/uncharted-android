@@ -187,10 +187,15 @@ void ResumeReport(void* file, uint64_t now) {
 }
 } // namespace
 
+void NoteResumeCause(bool resume); // vk_runtime.cpp (diagnosis)
+
 void Scheduler::BeginRendering(const RenderState& new_state) {
     FrontCheck check{this, "BeginRendering"};
     if (is_rendering && render_state == new_state) {
         return;
+    }
+    if (bbp_detail && !is_rendering) {
+        NoteResumeCause(have_last_ended && new_state == last_ended_state);
     }
     if (bbp_detail && !is_rendering && have_last_ended && new_state == last_ended_state) {
         static const bool registered = (bbp_add_reporter(ResumeReport), true);

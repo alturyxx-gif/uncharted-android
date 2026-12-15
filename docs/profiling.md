@@ -301,3 +301,19 @@ three renderer threads, U3 museum, 1440p, 5 s:
   clear / image clear checks (`BB_SKIN_FAST_BIND=0`: as before). PC call graphs, draw recording
   thread: AddSkinJob 13.3% -> 12.5%, IsComputeMetaClear 1.6% -> 0.3%. The rest of its binding is
   ObtainBuffer (finding and synchronising the buffers), which the batch needs.
+
+## Pass resumes (2026-12-15)
+
+The capture's `pass_resume_causes` (vk_runtime.cpp NoteResumeCause) names the barriers that end a
+pass which then resumes with the same attachments (layouts raw, as VkImageLayout numbers). U3
+museum, PC, per frame: images written by compute (GENERAL) sampled mid-pass 3.5; the depth/stencil
+target between "depth read-only, stencil attachment" and "depth and stencil read-only" 3.4 each
+way; buffer-only barriers 2.6.
+
+- `BB_EAGER_SAMPLE` (on): images whose GENERAL -> sampled transition broke a pass are learned; a
+  dispatch writing one moves it to "sampled" right after the dispatch, between passes. Resumes
+  11.9 -> 8.7, passes 103 -> 99, loads 170 -> 160, stores 132 -> 127 a frame; picture unchanged.
+- Tried and reverted: keeping the depth target in "depth read-only, stencil attachment" for
+  read-only draws and depth sampling. The barrier tracker is per image, not per aspect: the
+  stencil writes then made depth sampling a read-after-write barrier (resumes 11.7 -> 14.9).
+  Needs aspect-aware tracking.

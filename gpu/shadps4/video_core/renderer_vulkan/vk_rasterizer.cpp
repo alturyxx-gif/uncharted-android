@@ -2189,6 +2189,9 @@ static bool JitterFullScreenPass(u64 hash) {
 
 // bbport: BB_SKIP_SHADERS=<hash>,...: draws and dispatches of these pixel/compute shaders
 // are not recorded (diagnostic: which pass of a frame causes a visual problem).
+bool EagerSampleEnabled();        // vk_runtime.cpp
+bool EagerSampleImage(vk::Image image);
+
 // bbport: the game's effects that the settings switch off (bbport.ini effect_*, the launcher and
 // the in-game menu; live). Uncharted 3's passes, found on the PC by replacing each pass's output
 // (docs/profiling.md "Effect switches"): an effect that is off has its passes skipped and the
@@ -3755,6 +3758,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     });
     DebugState.IncDispatch();
 
+    EagerSampleWritten(); // bbport (vk_runtime.cpp EagerSampleImage)
     ResetBindings(true);
     scheduler.KickRecording();
     if (copy64_readback) {
@@ -3816,6 +3820,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     });
     DebugState.IncDispatch();
 
+    EagerSampleWritten(); // bbport (vk_runtime.cpp EagerSampleImage)
     ResetBindings(true);
     scheduler.KickRecording();
     SyncCheckpoint(scheduler);
@@ -4441,6 +4446,29 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     index_bind = {buffer->Handle(), offset, index_type};
+}
+
+// bbport: images the dispatch wrote that a draw later samples in the middle of a pass
+// (EagerSampleImage, vk_runtime.cpp) go to "sampled" now, between passes: that draw's
+// transition no longer breaks its pass.
+void Rasterizer::EagerSampleWritten() {
+    if (!EagerSampleEnabled()) {
+        return;
+    }
+    bool transited = false;
+    for (const auto& image_id : bound_images) {
+        auto& image = texture_cache.GetImage(image_id);
+        if (image.backing->state.layout == vk::ImageLayout::eGeneral &&
+            EagerSampleImage(image.GetImage())) {
+            transited |= runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                         vk::PipelineStageFlagBits2::eAllCommands,
+                                         vk::AccessFlagBits2::eShaderRead);
+        }
+    }
+    if (transited) {
+        runtime.FlushBarriers();
+        BBP_ADD(eager_samples, 1);
+    }
 }
 
 void Rasterizer::ResetBindings(bool is_compute) {
