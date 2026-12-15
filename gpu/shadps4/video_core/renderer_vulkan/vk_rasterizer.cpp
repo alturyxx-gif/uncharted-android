@@ -1101,8 +1101,35 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             memory->IsHostMapped(address, size)) {
             hash = XXH3_64bits(reinterpret_cast<const void*>(address), size);
             entry = &g_stream_dedupe.Slot(address, size);
-            if (entry->address == address && entry->size == size && entry->hash == hash &&
-                entry->position >= constant_ring->EpochStart()) {
+            const bool reuse = entry->address == address && entry->size == size &&
+                               entry->hash == hash && entry->position >= constant_ring->EpochStart();
+            // bbport diagnosis: BB_DEDUPE_STATS=1: per size class (powers of two) the copies
+            // hashed, the bytes hashed and the copies the hash spared; every 10 s.
+            static const bool dedupe_stats = std::getenv("BB_DEDUPE_STATS") != nullptr;
+            if (dedupe_stats) {
+                static std::array<std::array<u64, 3>, 32> buckets{};
+                static auto window = std::chrono::steady_clock::now();
+                auto& b = buckets[std::min<u32>(31, std::bit_width(size))];
+                ++b[0];
+                b[1] += size;
+                b[2] += reuse;
+                const auto now = std::chrono::steady_clock::now();
+                if (now - window >= std::chrono::seconds(10)) {
+                    const double secs = std::chrono::duration<double>(now - window).count();
+                    std::printf("Dedupe stats over %.1f s (size up to, hashed/s, MB hashed/s, "
+                                "spared %%):\n", secs);
+                    for (u32 i = 0; i < 32; ++i) {
+                        if (buckets[i][0]) {
+                            std::printf("  <=%llu B: %.0f/s, %.2f MB/s, %.0f%% spared\n",
+                                        1ull << i, buckets[i][0] / secs, buckets[i][1] / secs / 1e6,
+                                        100.0 * buckets[i][2] / buckets[i][0]);
+                        }
+                    }
+                    buckets = {};
+                    window = now;
+                }
+            }
+            if (reuse) {
                 ++g_stage_a_copies.reused;
                 g_stage_a_copies.reused_bytes += size;
                 // BB_STREAM_DEDUPE_CHECK=1: the copy bound again still holds those bytes.

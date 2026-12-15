@@ -277,3 +277,22 @@ Museum, PC 1440p: GPU 8.55 -> 8.26 ms a frame, passes 104 -> 97, loads 180 -> 16
 game's own Options > Display > Motion Blur (Off / Object / Object and Camera). Chromatic aberration
 and the game's AA: not found as passes of their own yet. `BB_LOAD_REPORT=1` prints which passes
 load their targets (every 10 s).
+
+## CPU call graphs on the PC (2026-12-15)
+
+`perf record -e cpu-clock --call-graph dwarf` (needs `kernel.perf_event_paranoid` <= 1) on the
+three renderer threads, U3 museum, 1440p, 5 s:
+
+- GPU command thread (shadPS4:GpuComm): PostDraw ~70% of the thread, CollectRingBindings ~55%:
+  the per-draw copies of the game's constant buffers into the constant ring. Their dedupe hash
+  (XXH3, libxxhash) ~18% of the thread, the copies themselves ~2%. `BB_DEDUPE_STATS=1`: ~800k
+  buffers/s, ~2 GB/s hashed (22 MB a frame, mostly 1-16 KiB), 50-60% spared in every size class
+  (~1.1 GB/s not copied). On the GPU-bound phone the dedupe likely pays (less memory traffic for
+  the GPU); revvv991 measured U3 faster without it on the CPU-bound G2. Phone A/B needed:
+  `BB_STREAM_DEDUPE=0`.
+- Draw recording thread (bb:DrawRec): 22 of 34% recording work; AddSkinJob ~14% of the thread,
+  62% of it the general BindResources (descriptor writes the batch does not use; it needs only
+  the buffers resident and their addresses).
+- Recorder thread (bb:VkRecorder): two thirds of its samples are its wait loop; on the phone that
+  loop idles in WFE (low power), on the PC it spins. The rest is the Vulkan driver's recording.
+- MovieDecodeThread exists only while a movie plays (the menu); it is not a gameplay cost.
