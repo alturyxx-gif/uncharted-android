@@ -216,7 +216,10 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         color_attachments[i] = vk::RenderingAttachmentInfo{
             .imageView = cb.image_view,
             .imageLayout = cb.image_layout,
-            .loadOp = cb.is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
+            // is_clear 2: the pass's first draw overwrites every pixel (BB_OVERWRITE_LOADS).
+            .loadOp = cb.is_clear == 2   ? vk::AttachmentLoadOp::eDontCare
+                      : cb.is_clear != 0 ? vk::AttachmentLoadOp::eClear
+                                         : vk::AttachmentLoadOp::eLoad,
             .storeOp = vk::AttachmentStoreOp::eStore,
             .clearValue = vk::ClearValue{.color = vk::ClearColorValue{.uint32 = cb.clear_value}},
         };
@@ -252,18 +255,21 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (bbp_detail) {
         u64 stores = db.has_depth + db.has_stencil;
         u64 clears = (db.has_depth && db.depth_clear) + (db.has_stencil && db.stencil_clear);
+        u64 overwrites = 0;
         const u64 skipped_stores = (db.has_depth && depth_attachment.storeOp == vk::AttachmentStoreOp::eNone) +
                                    (db.has_stencil && stencil_attachment.storeOp == vk::AttachmentStoreOp::eNone);
         for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
             if (color_attachments[i].imageView) {
                 ++stores;
-                clears += render_state.color_attachments[i].is_clear;
+                clears += render_state.color_attachments[i].is_clear == 1;
+                overwrites += render_state.color_attachments[i].is_clear == 2;
             }
         }
         BBP_ADD(attachment_stores, stores - skipped_stores);
         BBP_ADD(attachment_store_none, skipped_stores);
         BBP_ADD(attachment_clears, clears);
-        BBP_ADD(attachment_loads, stores - clears);
+        BBP_ADD(attachment_loads, stores - clears - overwrites);
+        BBP_ADD(attachment_load_none, overwrites);
         BBP_ADD(attachment_pixels, (2*stores-clears)*render_state.width*render_state.height*render_state.num_layers);
     }
     const vk::RenderingInfo rendering_info = {

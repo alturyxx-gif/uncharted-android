@@ -241,3 +241,15 @@ the GPU's (64 tables, waits for the GPU). Result: 20-25% of values bit-exact, th
 (at most 0.5%) relative: Adreno's sin/cos/inversesqrt are less exact than the CPU's libm. Neither
 matches the PS4's GCN bit for bit. `BB_TRACE_CS=<hash>[,...]` prints those shaders' buffers, images,
 stream order and what forces their barriers. The launcher sets both switches for U3.
+
+## Render-pass loads of full-screen passes (2026-12-14, measured on the PC)
+
+The PC (Linux build, `build.sh`) counts render passes, loads and stores with the same code as the
+phone; without `BB_GPU_PROFILE` (its per-shader timing splits passes) U3's museum gives 102 passes a
+frame on the PC against 104 on the phone. `BB_OVERWRITE_LOADS=1`: a pass whose first draw is the
+full-screen vertex shader `f585649d` (3-6 vertices, one instance) with a pixel shader that cannot
+discard, no depth or stencil test, viewport and scissor over the whole target, does not load the
+color targets it writes without blending and with all channels (`loadOp` DONT_CARE). Loads 190 ->
+178 a frame (`attachment_load_none` 10.3). `BB_OVERWRITE_LOADS=2` clears those targets to magenta
+instead: none was left in the picture, so the draws cover their targets (a GPU that keeps
+old contents on DONT_CARE, like NVIDIA, would hide a mistake that the phone's tiler shows).

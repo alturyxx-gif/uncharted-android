@@ -1288,6 +1288,10 @@ public class Launcher extends Activity {
                 env[i] += "BB_CPU_TABLES=1\n";
             if (u3 && !envNames("BB_APPEND_RUN"))
                 env[i] += "BB_APPEND_RUN=1\n";
+            // Full-screen passes whose first draw overwrites the whole target skip loading it (~10
+            // loads a frame; checked on the PC with BB_OVERWRITE_LOADS=2: no magenta left).
+            if (u3 && !envNames("BB_OVERWRITE_LOADS"))
+                env[i] += "BB_OVERWRITE_LOADS=1\n";
         }
         StringBuilder e = new StringBuilder();
         e.append("# Written by the launcher on every start; edit the settings there.\n");

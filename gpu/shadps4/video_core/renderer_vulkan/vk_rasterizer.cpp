@@ -2494,6 +2494,50 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             state.color_attachments[0].clear_value = {};
         }
     }
+    // bbport: BB_OVERWRITE_LOADS=1: a pass whose first draw overwrites every pixel of a color
+    // target does not load that target (on a tiling GPU each load is a full-screen read). The
+    // draw: the full-screen vertex shader (f585649d, 3-6 vertices, one instance), a pixel shader
+    // that cannot discard, no depth or stencil test, viewport and scissor over the whole target;
+    // per target: no blending, all four channels written. =2: check mode: those targets are
+    // cleared to magenta instead, so a pixel the draw does not cover shows (on any GPU).
+    static const int overwrite_loads = [] {
+        const char* env = std::getenv("BB_OVERWRITE_LOADS");
+        return env ? std::atoi(env) : 0;
+    }();
+    if (overwrite_loads > 0 && state.num_color_attachments > 0 && scheduler.WillBeginRendering(state)) {
+        const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const auto& regs = Regs();
+        const auto& ds = scheduler.GetDynamicState();
+        bool full = vs && u32(vs->pgm_hash) == 0xf585649du && ps && !ps->has_discard &&
+                    !regs.depth_shader_control.kill_enable && !regs.depth_control.depth_enable &&
+                    !regs.depth_control.stencil_enable && regs.num_indices >= 3 &&
+                    regs.num_indices <= 6 && regs.num_instances.NumInstances() <= 1 &&
+                    !ds.viewports.empty() && !ds.scissors.empty();
+        if (full) {
+            const auto& v = ds.viewports[0];
+            const auto& sc = ds.scissors[0];
+            const float y0 = std::min(v.y, v.y + v.height), y1 = std::max(v.y, v.y + v.height);
+            full = v.x <= 0.0f && v.x + v.width >= float(state.width) && y0 <= 0.0f &&
+                   y1 >= float(state.height) && sc.offset.x <= 0 && sc.offset.y <= 0 &&
+                   s64(sc.offset.x) + sc.extent.width >= state.width &&
+                   s64(sc.offset.y) + sc.extent.height >= state.height;
+        }
+        for (u32 c = 0; full && c < state.num_color_attachments; ++c) {
+            auto& a = state.color_attachments[c];
+            if (!a.image_view || a.is_clear || regs.blend_control[c].enable ||
+                ((regs.color_target_mask.raw >> (4 * c)) & 0xfu) != 0xfu) {
+                continue;
+            }
+            if (overwrite_loads == 2) {
+                a.is_clear = 1;
+                a.clear_value = {std::bit_cast<u32>(1.0f), 0u, std::bit_cast<u32>(1.0f),
+                                 std::bit_cast<u32>(1.0f)};
+            } else {
+                a.is_clear = 2;
+            }
+        }
+    }
     // g2-arm64 experiment: BB_REDIRECT_PS=<hash>: that pixel shader's draws render into a
     // scratch 1920x1080 RGBA8 image of their own instead of their first color target.
     static const u32 redirect_ps = [] {
