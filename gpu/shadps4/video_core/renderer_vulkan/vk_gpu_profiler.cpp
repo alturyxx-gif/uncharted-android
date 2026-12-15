@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "bb_profile.h"
 #include <algorithm>
 #include <cstdlib>
 
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "bb_profile.h"
 
 namespace Vulkan {
 
+// bbport: the profiler's detailed and deep modes (BB_PROFILE 2 / 3) time the GPU per pass
+// (BB_GPU_PROFILE 1 / 2) unless BB_GPU_PROFILE says otherwise, as GameActivity sets it on
+// Android: without it a capture cannot tell CPU from GPU limits (the PC's run script).
+static const char* GpuProfileSetting() {
+    if (const char* env = std::getenv("BB_GPU_PROFILE")) {
+        return env;
+    }
+    return bbp_mode == 2 ? "1" : bbp_mode == 3 ? "2" : nullptr;
+}
+
 void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
-    const char* env = std::getenv("BB_GPU_PROFILE");
+    const char* env = GpuProfileSetting();
     if (!env || env[0] < '1' || env[0] > '3' || instance_ptr) {
         return;
     }
@@ -30,7 +40,7 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
     for (auto& k : keys) {
         k.reserve(SliceQueries);
     }
-    const char* env = std::getenv("BB_GPU_PROFILE");
+    const char* env = GpuProfileSetting();
     by_shader = env && env[0] >= '2';
     if (env && env[0] == '3' &&
         instance.GetPhysicalDevice().getFeatures().pipelineStatisticsQuery) {

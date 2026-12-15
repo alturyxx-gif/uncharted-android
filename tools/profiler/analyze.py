@@ -546,8 +546,26 @@ def bottlenecks(cap: C.Capture, summ: dict | None = None) -> list:
                                   "coincidence within 150 ms, not proof of cause"], rng, "compile",
                                  "a warm-cache run at the same place: stutters that vanish were compiles"))
             else:
-                out.append(_diag("stutter", "%d stutters without compiles nearby" % len(st_times), "low",
-                                 ["worst frame %.1f ms" % f["max_ms"]], rng, "memory",
+                # Episodes: stutters within 1 s of each other. A burst right after a level
+                # loads (U3: its loading screen runs at full speed, so it is not detected as
+                # loading) reads as one hitch, not as a steady problem.
+                episodes = []
+                for t in sorted(st_times):
+                    if episodes and t - episodes[-1][1] <= 1e9:
+                        episodes[-1][1] = t
+                        episodes[-1][2] += 1
+                    else:
+                        episodes.append([t, t, 1])
+                evidence = ["worst frame %.1f ms" % f["max_ms"],
+                            "%d episode%s: %s" % (len(episodes), "" if len(episodes) == 1 else "s",
+                                                  ", ".join("%d at %.1f-%.1f s" % (n, _rel(cap, a), _rel(cap, b))
+                                                            for a, b, n in episodes[:8]))]
+                if len(episodes) <= 3:
+                    evidence.append("all within a few short bursts (loading transitions?): not a steady "
+                                    "stutter; check where the capture's level loads happened")
+                out.append(_diag("stutter", "%d stutters without compiles nearby (outside loading and "
+                                 "the %.0f s after it)" % (len(st_times), LOADING_SETTLE_S), "low",
+                                 evidence, rng, "memory",
                                  "detailed mode: fault_ns and wait_ns per flip around those frames"))
 
     # Thermal
@@ -590,11 +608,19 @@ def _fps_trend(cap, s):
     return (f1, f2) if f1 and f2 else None
 
 
+# After a loading screen the level streams in for a moment: its first frames are uneven
+# without anything being wrong (U3's museum on the PC: 10 spikes within 0.3 s after the load,
+# none in the next minute). Stutters are counted outside loading and this settle time.
+LOADING_SETTLE_S = 2.0
+
+
 def _stutter_times(cap, s):
     w = {"start_ns": None, "end_ns": None, "loading": []}
     if s["window"]["start_s"] is not None and cap.start_ns is not None:
+        settle = int(LOADING_SETTLE_S * 1e9)
         w = {"start_ns": cap.start_ns + int(s["window"]["start_s"] * 1e9),
-             "end_ns": cap.start_ns + int(s["window"]["end_s"] * 1e9), "loading": []}
+             "end_ns": cap.start_ns + int(s["window"]["end_s"] * 1e9),
+             "loading": [(a, b + settle) for a, b in detect_loading(cap)]}
     ft = [(t, m) for t, m in C.frame_times(cap) if _in_window(t, w)]
     return [ft[i][0] for i, _ in S.stutters([m for _, m in ft])]
 
