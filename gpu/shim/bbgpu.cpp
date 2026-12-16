@@ -519,6 +519,17 @@ extern "C" void bbgpu_trophy_notify(int grade, const char* game, const char* nam
                                               : std::vector<unsigned char>());
 }
 
+// bbport: whether a switch of the settings' effect list (BbSettings::Effects) is on, for the
+// runtime's C code (runtime_file.c: skip_intro). Unknown keys: 0.
+extern "C" int bbgpu_effect_on(const char* key) {
+    for (int e = 0; e < BbSettings::EffectCount; ++e) {
+        if (std::strcmp(BbSettings::Effects[e].key, key) == 0) {
+            return BbSettings::Get().effects[e].load(std::memory_order_relaxed) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
 extern "C" int bbgpu_overlay_captures_input(void) {
     return BbOverlay::CapturesInput() ? 1 : 0;
 }

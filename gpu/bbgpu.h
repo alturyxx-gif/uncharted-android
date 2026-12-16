@@ -32,6 +32,8 @@ int bbgpu_text_input_begin(const char *initial_utf8, const char *prompt_utf8);
 int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
 /* 1 while the in-game settings menu is open: the game's pad input is held neutral. */
 int bbgpu_overlay_captures_input(void);
+/* Whether a settings switch (BbSettings::Effects key, e.g. "skip_intro") is on. */
+int bbgpu_effect_on(const char *key);
 /* The game reads the controller: the frame start of the low latency mode (NVIDIA Reflex / AMD
  * Anti-Lag 2, BB_LOW_LATENCY), which may sleep there until the GPU is ready for the next frame. */
 void bbgpu_input_sample(void);

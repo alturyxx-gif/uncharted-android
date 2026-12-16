@@ -59,6 +59,8 @@ typedef struct { uint64_t target, kind, value, addend; } Reloc;
 static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
+static int has_skip_intro_flag;  /* the executable has bp_skipintromovie (skip_intro) */
+static int has_collection_flag;  /* ... and the collection's ispartofuccollection */
 static size_t page_size;
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
 static LinkedModule modules[16];
@@ -3322,6 +3324,13 @@ int main(int argc, char **argv) {
     {
         uint64_t image_end=0;
         for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>image_end) image_end=segments[s].address+segments[s].size;
+        /* skip_intro: whether the executable knows Bluepoint's bp_skipintromovie (searched per
+           segment: the gaps between segments are not mapped). */
+        for (uint64_t s=0;s<ns;++s) {
+            const unsigned char *at=image+segments[s].address;
+            has_skip_intro_flag|=segments[s].size>18 && memmem(at,segments[s].size,"bp_skipintromovie",18)!=NULL;
+            has_collection_flag|=segments[s].size>21 && memmem(at,segments[s].size,"ispartofuccollection",21)!=NULL;
+        }
         install_game_callbacks(segments, ns, image_end);
         patch_eop_tick_wait(image_end);
         patch_frame_params_wait(image_end);
@@ -3430,6 +3439,22 @@ int main(int argc, char **argv) {
             params.argc=n-1; params.argv[n-1]=NULL;
         } else if (n) { params.argc=1; params.argv[1]=NULL; }
         printf("Guest argv: %s (+%" PRIu64 " arguments)\n",params.argv[0],params.argc-1);
+    }
+    /* bbport: "Skip intro videos" (skip_intro): the startup logos (Sony, Naughty Dog, Bluepoint)
+     * are skipped by the games' own arguments. The collection's executable and U2's take
+     * Bluepoint's bp_skipintromovie; U3's has no such option but plays no logos when the
+     * collection starts it (ispartofuccollection, as the collection's menu passes it). Each is
+     * given only to an executable that has it: an option parser may take an unknown argument
+     * for something else. */
+    if (bbgpu_effect_on("skip_intro")) {
+        const char *flag=has_skip_intro_flag ? "bp_skipintromovie"
+                        : has_collection_flag ? "ispartofuccollection" : NULL;
+        for (uint64_t i=0;flag && i<params.argc;++i) if (!strcmp(params.argv[i],flag)) flag=NULL;
+        if (flag && params.argc<33) {
+            params.argv[params.argc++]=flag;
+            params.argv[params.argc]=NULL;
+            printf("Guest argv: + %s (Skip intro videos)\n",flag);
+        }
     }
     const uint64_t exit_callback=guest_host_function((const void *)guest_exit,"guest_exit",GUEST_ABI_SYSV);
 #ifdef _WIN32
