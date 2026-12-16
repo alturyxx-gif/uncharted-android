@@ -235,15 +235,19 @@ static ABI int32_t attr_destroy(GuestAttr **attr) {
     if (!attr || !*attr) return orbis_error(EINVAL);
     free(*attr); *attr = NULL; return 0;
 }
-/* bbport: the guest's mutexes and condition variables are the port's own futex locks on Linux
- * and Android (BB_GUEST_LOCK=pthread: the host's pthread ones, as before; always off Linux). A
+/* bbport: the guest's mutexes and condition variables can be the port's own futex locks on Linux
+ * and Android (BB_GUEST_LOCK=own; default and off Linux: the host's pthread ones). A
  * held lock is first waited on in place: on ARM in WFE, the core idle until the lock's cache line
  * is written (the release wakes it at once), elsewhere with pause; only after BB_LOCK_SPIN_US
  * (default 50 on ARM, 10 elsewhere) does the thread sleep on the futex. U2's job system lock
  * (jobSysLock, ~272,000 locks/s, held 0.2 us, waits mostly under 5 us) cost ~79,500 futex sleeps
  * and wake-ups a second on the job workers with host mutexes, which sleep at once. An unlock or
  * a signal makes a system call only when a thread is actually asleep. Semantics as the host
- * types: error-checking (EDEADLK on relock, EPERM on a foreign unlock), recursive, normal. */
+ * types: error-checking (EDEADLK on relock, EPERM on a foreign unlock), recursive, normal.
+ * Off by default (BB_GUEST_LOCK=own turns it on): on the S25 Ultra at a 60 FPS cap in U2 it cut
+ * the lock waits ~65% with a 10-50 us wait in place, but the 1% lows fell (43.5 -> ~39 FPS,
+ * a waiting job worker keeping a core a renderer thread needed) and the CPU load rose ~0.1
+ * core; without the wait in place it measured as the host's. docs/profiling.md. */
 #if defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -254,7 +258,7 @@ static int own_locks(void) {
     static int on = -1;
     if (on < 0) {
         const char *env = getenv("BB_GUEST_LOCK");
-        on = !(env && !strcmp(env, "pthread"));
+        on = env && !strcmp(env, "own");
         printf("Runtime: guest mutexes and condition variables: %s\n", on ? "own futex locks" : "host pthread");
     }
     return on;

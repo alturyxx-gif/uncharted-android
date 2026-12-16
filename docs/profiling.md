@@ -359,3 +359,9 @@ at 640x360 uncapped, own/pthread/own/pthread, 60 s each, 90 s between (2026-12-1
 The guest's lock waits fall 60-70%; the FPS follows the GPU clock (throttling over the series,
 the pauses did not cool the phone), all four on one curve: no FPS gain shown in this GPU-bound
 scene. CPU 4.9-5.1 cores either way.
+
+At a 60 FPS cap (U2 train scene, back to back after a 2-minute warm-up, all at ~400 MHz GPU):
+pthread 1% low 43.8 / 43.4 (start / end), lock waits 4.0 / 3.9 ms a frame; own with no wait in
+place: the same (42.3, 3.9); own with 10 / 50 us: lock waits 1.45 / 1.27, but 1% lows 39.3 / 38.8,
+CPU +0.1 core (the job workers waiting in place). Energy per frame 76-86 mJ, within the noise of
+the two pthread runs (86, 79). The own locks stay off by default (BB_GUEST_LOCK=own).
