@@ -27,7 +27,7 @@ KEY_COUNTERS = {
     "image_upload_bytes": "image upload bytes", "tracker_faults": "write faults (tracker)",
     "tex_invalidations": "texture invalidations", "buf_invalidations": "buffer invalidations",
     "hle_calls": "host calls", "jit_blocks": "JIT blocks", "fiber_switches": "fiber switches",
-    "mutex_locks": "guest mutex locks", "mutex_slow": "contended mutex locks",
+    "mutex_locks": "guest mutex locks", "mutex_slow": "contended mutex locks", "mutex_spun": "contended locks got by spinning",
     "cond_waits": "cond waits", "sem_waits": "blocking semaphore waits",
     "timeline_queries": "timeline queries", "skin_vertices": "skinned vertices",
     "prep_hit": "prepared draws used", "prep_miss": "prepared draws missed",

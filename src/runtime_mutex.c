@@ -106,19 +106,64 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
     pthread_mutex_unlock(&static_init);
     return e;
 }
+/* bbport: a held mutex is retried for a few microseconds before the thread sleeps, as the PS4's
+ * libthr spins on a contended mutex before blocking: most of the game's locks are held for
+ * microseconds, and a host mutex goes straight to a futex sleep and a wake-up (context switches,
+ * tens of microseconds). BB_MUTEX_SPIN_US: the spin in microseconds (default 0: off). U2 on the
+ * PC (CPU-bound, 2026-12-15): 10 us caught 233 of ~360 contended locks a frame (contended 14.2%
+ * -> 9.3%) but the wait hardly moved (0.62 -> 0.60 ms a frame) nor the FPS: the wait is a few
+ * locks held long. Off until the phone shows a gain (spinning costs power there). Each retry is a
+ * trylock, as the profiled path below already does: the same results for every mutex type. */
+static unsigned mutex_spin_ns(void) {
+    static int ns = -1;
+    if (ns < 0) {
+        const char *env = getenv("BB_MUTEX_SPIN_US");
+        long us = env ? strtol(env, NULL, 10) : 0;
+        ns = us > 0 && sysconf(_SC_NPROCESSORS_ONLN) > 1 ? (int)(us < 1000 ? us : 1000) * 1000 : 0;
+    }
+    return (unsigned)ns;
+}
+static inline void spin_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+static uint64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+/* After a trylock found it held (EBUSY): 0 when a retry got it, else EBUSY. */
+static int spin_for_mutex(pthread_mutex_t *native) {
+    const unsigned budget = mutex_spin_ns();
+    if (!budget) return EBUSY;
+    const uint64_t end = mono_ns() + budget;
+    for (unsigned round = 1;; ++round) {
+        for (int i = 0; i < 32; ++i) spin_pause();
+        const int r = pthread_mutex_trylock(native);
+        if (r != EBUSY) return r;
+        if (!(round & 7) && mono_ns() >= end) return EBUSY;
+    }
+}
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
+    pthread_mutex_t *native = &(*mutex)->native;
     if (bbp_detail) {
         /* Profiling (docs/profiling.md): a free mutex is a fast lock; a held one is timed until
-         * it is ours. trylock then lock gives the same results as lock for every mutex type. */
+         * it is ours (mutex_spun: the spin got it). trylock then lock gives the same results as
+         * lock for every mutex type. */
         BBP_ADD(mutex_locks, 1);
-        int r = pthread_mutex_trylock(&(*mutex)->native);
+        int r = pthread_mutex_trylock(native);
         if (r == 0) {
             BBP_ADD(mutex_fast, 1);
         } else if (r == EBUSY) {
             const uint64_t start = bbp_now();
-            r = pthread_mutex_lock(&(*mutex)->native);
+            r = spin_for_mutex(native);
+            if (r == 0) BBP_ADD(mutex_spun, 1);
+            else if (r == EBUSY) r = pthread_mutex_lock(native);
             BBP_ADD(mutex_slow, 1);
             BBP_ADD(mutex_wait_ns, bbp_now() - start);
         }
@@ -126,7 +171,12 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
         if (!e) count_event(Locks);
         return e;
     }
-    e = orbis_error(pthread_mutex_lock(&(*mutex)->native));
+    int r = mutex_spin_ns() ? pthread_mutex_trylock(native) : EBUSY;
+    if (r == EBUSY) {
+        r = spin_for_mutex(native);
+        if (r == EBUSY) r = pthread_mutex_lock(native);
+    }
+    e = orbis_error(r);
     if (!e) count_event(Locks);
     return e;
 }

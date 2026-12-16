@@ -15,6 +15,7 @@
     X(mutex_locks) \
     X(mutex_wait_ns) \
     X(mutex_slow) \
+    X(mutex_spun) \
     X(cond_waits) \
     X(cond_wait_ns) \
     X(cond_wakeups) \
