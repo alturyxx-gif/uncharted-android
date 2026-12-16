@@ -345,3 +345,17 @@ sites as image offsets). `BB_DUMP_IMAGE=<file>` writes the loaded image for disa
   (216 ms/s: spinning replaces sleeping); the PC's FPS is set by the renderer threads either way.
 - Everything else is small: `JobSysPowerSave` 8 ms/s, other job system instances 1-5 ms/s; one
   unnamed lock held 86 us on average (+0x4e2b77) has no waiters.
+
+Own futex locks (BB_GUEST_LOCK, default own; `pthread` for the host's), S25 Ultra, U2 train scene
+at 640x360 uncapped, own/pthread/own/pthread, 60 s each, 90 s between (2026-12-15):
+
+| run | FPS | GPU MHz | battery C | mutex wait ms/frame |
+|---|---|---|---|---|
+| own 1 | 130.7 | 725 | 32.6-34.7 | 1.79 |
+| pthread 1 | 115.3 | 525 | 37.0-38.3 | 6.00 |
+| own 2 | 103.7 | 482 | 39.3-40.2 | 2.65 |
+| pthread 2 | 81.5 | 221 | 40.9-41.4 | 6.82 |
+
+The guest's lock waits fall 60-70%; the FPS follows the GPU clock (throttling over the series,
+the pauses did not cool the phone), all four on one curve: no FPS gain shown in this GPU-bound
+scene. CPU 4.9-5.1 cores either way.
