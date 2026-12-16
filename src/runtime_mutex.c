@@ -12,7 +12,14 @@
 #include <unistd.h>
 typedef struct { int type; } GuestAttr;
 typedef struct MutexReport MutexReport;
-typedef struct { pthread_mutex_t native; MutexReport *report; char name[32]; } GuestMutex;
+typedef struct {
+    pthread_mutex_t native;   /* BB_GUEST_LOCK=pthread (and off Linux) */
+    uint32_t state;           /* own lock: 0 free, 1 held, 2 held with sleepers */
+    int type;                 /* PS4 type: 1 error-checking, 2 recursive, 3 normal, 4 adaptive */
+    uintptr_t owner;          /* own lock: the holder (thread token), 0 none */
+    uint32_t count;           /* own lock: recursive depth */
+    MutexReport *report; char name[32];
+} GuestMutex;
 static _Atomic size_t created, conds;
 /* Keep hot counters off shared cache lines. Slots can be reused after wrap. */
 enum Counter { Locks, Unlocks, Waits, Wakeups, Switches, NumCounters };
@@ -228,6 +235,161 @@ static ABI int32_t attr_destroy(GuestAttr **attr) {
     if (!attr || !*attr) return orbis_error(EINVAL);
     free(*attr); *attr = NULL; return 0;
 }
+/* bbport: the guest's mutexes and condition variables are the port's own futex locks on Linux
+ * and Android (BB_GUEST_LOCK=pthread: the host's pthread ones, as before; always off Linux). A
+ * held lock is first waited on in place: on ARM in WFE, the core idle until the lock's cache line
+ * is written (the release wakes it at once), elsewhere with pause; only after BB_LOCK_SPIN_US
+ * (default 50 on ARM, 10 elsewhere) does the thread sleep on the futex. U2's job system lock
+ * (jobSysLock, ~272,000 locks/s, held 0.2 us, waits mostly under 5 us) cost ~79,500 futex sleeps
+ * and wake-ups a second on the job workers with host mutexes, which sleep at once. An unlock or
+ * a signal makes a system call only when a thread is actually asleep. Semantics as the host
+ * types: error-checking (EDEADLK on relock, EPERM on a foreign unlock), recursive, normal. */
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <limits.h>
+#endif
+static int own_locks(void) {
+#if defined(__linux__)
+    static int on = -1;
+    if (on < 0) {
+        const char *env = getenv("BB_GUEST_LOCK");
+        on = !(env && !strcmp(env, "pthread"));
+        printf("Runtime: guest mutexes and condition variables: %s\n", on ? "own futex locks" : "host pthread");
+    }
+    return on;
+#else
+    return 0;
+#endif
+}
+static _Thread_local char thread_token_byte;
+static uintptr_t thread_token(void) { return (uintptr_t)&thread_token_byte; }
+#if defined(__linux__)
+static long futex_call(uint32_t *word, int op, uint32_t value, const struct timespec *abs_realtime) {
+    if (op == FUTEX_WAIT_BITSET)
+        return syscall(SYS_futex, word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | (abs_realtime ? FUTEX_CLOCK_REALTIME : 0),
+                       value, abs_realtime, NULL, FUTEX_BITSET_MATCH_ANY);
+    return syscall(SYS_futex, word, op | FUTEX_PRIVATE_FLAG, value, NULL, NULL, 0);
+}
+/* 0 woken (or the value changed), ETIMEDOUT at the deadline. */
+static int futex_wait_until(uint32_t *word, uint32_t value, const struct timespec *abs_realtime) {
+    const long r = futex_call(word, FUTEX_WAIT_BITSET, value, abs_realtime);
+    return r < 0 && errno == ETIMEDOUT ? ETIMEDOUT : 0;
+}
+static void futex_wake(uint32_t *word, int count) { futex_call(word, FUTEX_WAKE, (uint32_t)count, NULL); }
+#endif
+static unsigned lock_spin_ns(void) {
+    static int ns = -1;
+    if (ns < 0) {
+        const char *env = getenv("BB_LOCK_SPIN_US");
+#if defined(__aarch64__)
+        long us = env ? strtol(env, NULL, 10) : 50;
+#else
+        long us = env ? strtol(env, NULL, 10) : 10;
+#endif
+        ns = us > 0 && sysconf(_SC_NPROCESSORS_ONLN) > 1 ? (int)(us < 1000 ? us : 1000) * 1000 : 0;
+    }
+    return (unsigned)ns;
+}
+static uint64_t lock_clock_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+/* One step of waiting while *word is not 0 (a held lock): WFE on ARM (woken by any write to the
+ * line, an interrupt or the timer event stream), pauses elsewhere. */
+static inline void wait_while_held(uint32_t *word) {
+#if defined(__aarch64__)
+    uint32_t v;
+    __asm__ __volatile__("ldaxr %w0, [%1]" : "=r"(v) : "r"(word) : "memory");
+    if (v) __asm__ __volatile__("wfe" ::: "memory");
+#else
+    (void)word;
+    for (int i = 0; i < 32; ++i) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+#endif
+}
+static int own_try_acquire(GuestMutex *m) {
+    uint32_t expected = 0;
+    return __atomic_compare_exchange_n(&m->state, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static void own_set_owner(GuestMutex *m) {
+    __atomic_store_n(&m->owner, thread_token(), __ATOMIC_RELAXED);
+    m->count = 1;
+}
+/* how: 0 free at once, 1 got while waiting in place, 2 after sleeping. Returns 0, EDEADLK, or
+ * ETIMEDOUT (abs_realtime given). */
+static int own_lock(GuestMutex *m, const struct timespec *abs_realtime, int *how) {
+#if defined(__linux__)
+    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == thread_token()) {
+        if (m->type == 2) { ++m->count; if (how) *how = 0; return 0; }
+        if (m->type != 3) return EDEADLK;
+    }
+    if (own_try_acquire(m)) { own_set_owner(m); if (how) *how = 0; return 0; }
+    const unsigned budget = lock_spin_ns();
+    if (budget) {
+        const uint64_t end = lock_clock_ns() + budget;
+        for (unsigned n = 1;; ++n) {
+            wait_while_held(&m->state);
+            if (!__atomic_load_n(&m->state, __ATOMIC_RELAXED) && own_try_acquire(m)) {
+                own_set_owner(m); if (how) *how = 1; return 0;
+            }
+#if defined(__aarch64__)
+            if (lock_clock_ns() >= end) break;
+#else
+            if (!(n & 15) && lock_clock_ns() >= end) break;
+#endif
+        }
+    }
+    /* Sleep: mark the lock contended (2) so the release wakes a sleeper; taken while marked. */
+    uint32_t c = __atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE);
+    while (c) {
+        if (futex_wait_until(&m->state, 2, abs_realtime) == ETIMEDOUT) {
+            c = 0;
+            if (__atomic_compare_exchange_n(&m->state, &c, 2, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+            return ETIMEDOUT;
+        }
+        c = __atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE);
+    }
+    own_set_owner(m); if (how) *how = 2; return 0;
+#else
+    (void)m; (void)abs_realtime; (void)how; return EINVAL;
+#endif
+}
+static int own_trylock(GuestMutex *m) {
+    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == thread_token() && m->type == 2) { ++m->count; return 0; }
+    if (own_try_acquire(m)) { own_set_owner(m); return 0; }
+    return EBUSY;
+}
+/* full: release whatever the recursive depth (a condition wait). */
+static int own_unlock(GuestMutex *m, int full) {
+#if defined(__linux__)
+    const int mine = __atomic_load_n(&m->owner, __ATOMIC_RELAXED) == thread_token();
+    if (m->type != 3 && !mine) return EPERM;
+    if (!__atomic_load_n(&m->state, __ATOMIC_RELAXED)) return EPERM;
+    if (m->type == 2 && !full && --m->count) return 0;
+    m->count = 0;
+    __atomic_store_n(&m->owner, 0, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&m->state, 0, __ATOMIC_RELEASE) == 2) futex_wake(&m->state, 1);
+    return 0;
+#else
+    (void)m; (void)full; return EINVAL;
+#endif
+}
+/* The layer the guest functions below use: the own lock, or the host's. */
+static int gm_trylock(GuestMutex *m) { return own_locks() ? own_trylock(m) : pthread_mutex_trylock(&m->native); }
+static int gm_lock(GuestMutex *m, int *how) {
+    if (own_locks()) return own_lock(m, NULL, how);
+    if (how) *how = 2;
+    return pthread_mutex_lock(&m->native);
+}
+static int gm_timedlock(GuestMutex *m, const struct timespec *abs_realtime) {
+    return own_locks() ? own_lock(m, abs_realtime, NULL) : pthread_mutex_timedlock(&m->native, abs_realtime);
+}
+static int gm_unlock(GuestMutex *m) { return own_locks() ? own_unlock(m, 0) : pthread_mutex_unlock(&m->native); }
+
 static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *name) {
     if (!out || (attr && !*attr)) return orbis_error(EINVAL);
     int type = attr ? (*attr)->type : 1;
@@ -235,6 +397,7 @@ static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *na
     GuestMutex *mutex = calloc(1, sizeof(*mutex));
     if (!mutex) return orbis_error(ENOMEM);
     if (name) snprintf(mutex->name, sizeof(mutex->name), "%s", name);
+    mutex->type = type;
     pthread_mutexattr_t native_attr;
     int e = pthread_mutexattr_init(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
@@ -311,35 +474,37 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     NOTE_SITE();
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
-    pthread_mutex_t *native = &(*mutex)->native;
+    GuestMutex *m = *mutex;
     if (mreport_on()) {
-        int r = pthread_mutex_trylock(native);
+        int r = gm_trylock(m);
         uint64_t waited = 0;
         if (r == EBUSY) {
             const uint64_t start = report_now();
-            r = spin_for_mutex(native);
-            if (r == EBUSY) r = pthread_mutex_lock(native);
+            r = own_locks() ? EBUSY : spin_for_mutex(&m->native);
+            if (r == EBUSY) r = gm_lock(m, NULL);
             waited = report_now() - start;
             if (!waited) waited = 1;
         }
-        if (!r) report_acquired(*mutex, waited);
+        if (!r) report_acquired(m, waited);
         e = orbis_error(r);
         if (!e) count_event(Locks);
         return e;
     }
     if (bbp_detail) {
         /* Profiling (docs/profiling.md): a free mutex is a fast lock; a held one is timed until
-         * it is ours (mutex_spun: the spin got it). trylock then lock gives the same results as
-         * lock for every mutex type. */
+         * it is ours (mutex_spun: got without sleeping). trylock then lock gives the same results
+         * as lock for every mutex type. */
         BBP_ADD(mutex_locks, 1);
-        int r = pthread_mutex_trylock(native);
+        int r = gm_trylock(m);
         if (r == 0) {
             BBP_ADD(mutex_fast, 1);
         } else if (r == EBUSY) {
             const uint64_t start = bbp_now();
-            r = spin_for_mutex(native);
-            if (r == 0) BBP_ADD(mutex_spun, 1);
-            else if (r == EBUSY) r = pthread_mutex_lock(native);
+            int how = 2;
+            r = own_locks() ? EBUSY : spin_for_mutex(&m->native);
+            if (r == 0) how = 1;
+            else if (r == EBUSY) r = gm_lock(m, &how);
+            if (r == 0 && how < 2) BBP_ADD(mutex_spun, 1);
             BBP_ADD(mutex_slow, 1);
             BBP_ADD(mutex_wait_ns, bbp_now() - start);
         }
@@ -347,10 +512,15 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
         if (!e) count_event(Locks);
         return e;
     }
-    int r = mutex_spin_ns() ? pthread_mutex_trylock(native) : EBUSY;
-    if (r == EBUSY) {
-        r = spin_for_mutex(native);
-        if (r == EBUSY) r = pthread_mutex_lock(native);
+    int r;
+    if (own_locks()) {
+        r = own_lock(m, NULL, NULL);
+    } else {
+        r = mutex_spin_ns() ? pthread_mutex_trylock(&m->native) : EBUSY;
+        if (r == EBUSY) {
+            r = spin_for_mutex(&m->native);
+            if (r == EBUSY) r = pthread_mutex_lock(&m->native);
+        }
     }
     e = orbis_error(r);
     if (!e) count_event(Locks);
@@ -360,7 +530,7 @@ static ABI int32_t mutex_trylock(GuestMutex **mutex) {
     NOTE_SITE();
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
-    e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
+    e = orbis_error(gm_trylock(*mutex));
     if (!e) count_event(Locks);
     if (!e && mreport_on()) report_acquired(*mutex, 0);
     return e;
@@ -369,14 +539,16 @@ static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
     if (mreport_on()) report_releasing(*mutex);
-    int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
+    int32_t e = orbis_error(gm_unlock(*mutex));
     if (!e) count_event(Unlocks);
     return e;
 }
 static ABI int32_t mutex_destroy(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return 0;
-    int e = pthread_mutex_destroy(&(*mutex)->native);
+    int e = own_locks() ? (__atomic_load_n(&(*mutex)->state, __ATOMIC_RELAXED) ? EBUSY : 0)
+                        : pthread_mutex_destroy(&(*mutex)->native);
+    if (!e && own_locks()) pthread_mutex_destroy(&(*mutex)->native);
     if (!e) { free(*mutex); *mutex = (GuestMutex *)(uintptr_t)2; }
     return orbis_error(e);
 }
@@ -394,19 +566,59 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
     if (e) return e;
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
-    e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
+    e = timed_error(gm_timedlock(*mutex, &end));
     if (!e) count_event(Locks);
     if (!e && mreport_on()) report_acquired(*mutex, 0);
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
-typedef struct { pthread_cond_t native; } GuestCond;
+typedef struct {
+    pthread_cond_t native; /* BB_GUEST_LOCK=pthread */
+    uint32_t seq;          /* own: bumped by each signal and broadcast (the futex word) */
+    uint32_t waiters;      /* own: threads waiting (a signal makes a system call only then) */
+} GuestCond;
+/* A wait on the own condition variable: the sequence is read before the mutex is released, so a
+ * signal between the release and the futex wait changes it and the wait returns at once. Spurious
+ * wake-ups are allowed (as POSIX); the mutex is taken again marked contended. ETIMEDOUT or 0. */
+static int own_cond_wait(GuestCond *c, GuestMutex *m, const struct timespec *abs_realtime) {
+#if defined(__linux__)
+    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) != thread_token() && m->type != 3) return EPERM;
+    const uint32_t depth = m->count;
+    __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
+    const uint32_t seq = __atomic_load_n(&c->seq, __ATOMIC_SEQ_CST);
+    own_unlock(m, 1);
+    const int r = futex_wait_until(&c->seq, seq, abs_realtime);
+    __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_RELAXED);
+    uint32_t s = __atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE);
+    while (s) { futex_wait_until(&m->state, 2, NULL); s = __atomic_exchange_n(&m->state, 2, __ATOMIC_ACQUIRE); }
+    own_set_owner(m);
+    m->count = depth ? depth : 1;
+    return r;
+#else
+    (void)c; (void)m; (void)abs_realtime; return EINVAL;
+#endif
+}
+static int own_cond_wake(GuestCond *c, int all) {
+#if defined(__linux__)
+    __atomic_fetch_add(&c->seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST)) futex_wake(&c->seq, all ? INT_MAX : 1);
+    return 0;
+#else
+    (void)c; (void)all; return EINVAL;
+#endif
+}
+static int gc_wait(GuestCond *c, GuestMutex *m) {
+    return own_locks() ? own_cond_wait(c, m, NULL) : pthread_cond_wait(&c->native, &m->native);
+}
+static int gc_timedwait(GuestCond *c, GuestMutex *m, const struct timespec *abs_realtime) {
+    return own_locks() ? own_cond_wait(c, m, abs_realtime) : pthread_cond_timedwait(&c->native, &m->native, abs_realtime);
+}
 
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return orbis_error(EINVAL);
-    GuestCond *c = malloc(sizeof(*c));
+    GuestCond *c = calloc(1, sizeof(*c));
     if (!c) return orbis_error(ENOMEM);
     int e = pthread_cond_init(&c->native, NULL);
     if (e) { free(c); return orbis_error(e); }
@@ -428,7 +640,8 @@ static int32_t ensure_cond(GuestCond **cond) {
 static ABI int32_t cond_destroy(GuestCond **cond) {
     if (!cond) return orbis_error(EINVAL);
     if ((uintptr_t)*cond < 2) return 0;
-    int e = pthread_cond_destroy(&(*cond)->native);
+    int e = own_locks() ? (__atomic_load_n(&(*cond)->waiters, __ATOMIC_RELAXED) ? EBUSY : 0) : 0;
+    if (!e) e = pthread_cond_destroy(&(*cond)->native);
     if (!e) { free(*cond); *cond = NULL; }
     return orbis_error(e);
 }
@@ -440,18 +653,18 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     count_event(Waits);
     if (mreport_on()) {
         report_releasing(*mutex);
-        const int r = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+        const int r = gc_wait(*cond, *mutex);
         report_acquired(*mutex, 0);
         return orbis_error(r);
     }
     if (bbp_detail) {
         const uint64_t start = bbp_now();
-        const int r = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+        const int r = gc_wait(*cond, *mutex);
         BBP_ADD(cond_waits, 1);
         BBP_ADD(cond_wait_ns, bbp_now() - start);
         return orbis_error(r);
     }
-    return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
+    return orbis_error(gc_wait(*cond, *mutex));
 }
 /* g2-arm64 diagnosis: BB_USLEEP_STATS=1 also reports the guest's timed condition variable waits
  * that last over 30 ms: the thread, the variable, the timeout asked, whether it timed out, the guest
@@ -469,22 +682,22 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     count_event(Waits);
     if (mreport_on()) {
         report_releasing(*mutex);
-        const int r = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+        const int r = gc_timedwait(*cond, *mutex, end);
         report_acquired(*mutex, 0);
         return timed_error(r);
     }
     if (bbp_detail && !cond_stats_on()) {
         const uint64_t start = bbp_now();
-        const int r = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+        const int r = gc_timedwait(*cond, *mutex, end);
         BBP_ADD(cond_waits, 1);
         BBP_ADD(cond_wait_ns, bbp_now() - start);
         return timed_error(r);
     }
-    if (!cond_stats_on()) return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
+    if (!cond_stats_on()) return timed_error(gc_timedwait(*cond, *mutex, end));
     struct timespec a, b, real;
     clock_gettime(CLOCK_MONOTONIC, &a);
     clock_gettime(CLOCK_REALTIME, &real);
-    const int r = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+    const int r = gc_timedwait(*cond, *mutex, end);
     clock_gettime(CLOCK_MONOTONIC, &b);
     const double ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
     if (ms > 30.0) {
@@ -507,12 +720,12 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
 static ABI int32_t cond_signal(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(pthread_cond_signal(&(*cond)->native));
+    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(own_locks() ? own_cond_wake(*cond, 0) : pthread_cond_signal(&(*cond)->native));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(pthread_cond_broadcast(&(*cond)->native));
+    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(own_locks() ? own_cond_wake(*cond, 1) : pthread_cond_broadcast(&(*cond)->native));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
