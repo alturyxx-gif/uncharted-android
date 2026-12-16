@@ -59,8 +59,11 @@ typedef struct { uint64_t target, kind, value, addend; } Reloc;
 static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
+/* bbport: the loaded guest image (runtime_mutex.c's BB_MUTEX_REPORT: lock call sites). */
+uintptr_t runtime_guest_image_base(void);
 static int has_skip_intro_flag;  /* the executable has bp_skipintromovie (skip_intro) */
 static int has_collection_flag;  /* ... and the collection's ispartofuccollection */
+uintptr_t runtime_guest_image_base(void) { return (uintptr_t)image; }
 static size_t page_size;
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
 static LinkedModule modules[16];
@@ -3326,6 +3329,16 @@ int main(int argc, char **argv) {
         for (uint64_t s=0;s<ns;++s) if (segments[s].address+segments[s].size>image_end) image_end=segments[s].address+segments[s].size;
         /* skip_intro: whether the executable knows Bluepoint's bp_skipintromovie (searched per
            segment: the gaps between segments are not mapped). */
+        /* bbport diagnosis: BB_DUMP_IMAGE=<file>: the loaded image as one file, the bytes at their
+           guest offsets (gaps zero), for disassembling call sites (objdump -b binary -m i386:x86-64
+           --adjust-vma=<image base>). */
+        if (getenv("BB_DUMP_IMAGE")) {
+            FILE *dump=fopen(getenv("BB_DUMP_IMAGE"),"wb");
+            for (uint64_t s=0;dump && s<ns;++s)
+                if (!fseek(dump,(long)segments[s].address,SEEK_SET))
+                    fwrite(image+segments[s].address,1,segments[s].size,dump);
+            if (dump) { fclose(dump); printf("Image dumped to %s (base %p)\n",getenv("BB_DUMP_IMAGE"),(void *)image); }
+        }
         for (uint64_t s=0;s<ns;++s) {
             const unsigned char *at=image+segments[s].address;
             has_skip_intro_flag|=segments[s].size>18 && memmem(at,segments[s].size,"bp_skipintromovie",18)!=NULL;

@@ -328,3 +328,20 @@ and mip chains are different objects. U3 museum, PC: ~72 stores a frame, ~3 wast
 stores of the 2048x2048 shadow map (one pass key for all three) and the 640x360 depth copy
 (ps ca8d55a3). Reads through buffer copies (the copy shaders) are not seen, so these may be
 read after all. Not acted on: too few, and a wrong skip shows only on the tiler.
+
+## Guest mutexes in U2 (2026-12-15)
+
+`BB_MUTEX_REPORT=1` (src/runtime_mutex.c): every 10 s the most waited-on guest mutexes, with name,
+locks, contention, wait/hold totals, histograms, and the game code holding and waiting (call
+sites as image offsets). `BB_DUMP_IMAGE=<file>` writes the loaded image for disassembly
+(`objdump -D -b binary -m i386:x86-64`, offsets = addresses). U2's train scene on the PC:
+
+- `jobSysLock` (Naughty Dog's job system, corelib mutex-ps4.cpp wrappers inlined, the mutex at
+  +0xd50 of the job system object; sites +0xb3ca89, +0xb3dfe9, +0xb29467, +0xb29d98): ~272,000
+  locks/s (~1,500 a frame), 31.7% contended, 223 ms/s of waiting. Holds: 96.7% under 1 us
+  (0.2 us average). Waits: 58% under 1 us, 27% 1-5 us, 15% 5-20 us. No preemption (job workers:
+  ~180 involuntary switches/s) but ~79,500 voluntary ones (futex sleeps and wake-ups) a second.
+- A 20 us spin halves those sleeps (34,100/s) and contention (16.4%) but not the waiting time
+  (216 ms/s: spinning replaces sleeping); the PC's FPS is set by the renderer threads either way.
+- Everything else is small: `JobSysPowerSave` 8 ms/s, other job system instances 1-5 ms/s; one
+  unnamed lock held 86 us on average (+0x4e2b77) has no waiters.

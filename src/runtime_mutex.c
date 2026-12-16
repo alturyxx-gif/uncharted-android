@@ -8,9 +8,11 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#include <stdint.h>
 #include <unistd.h>
 typedef struct { int type; } GuestAttr;
-typedef struct { pthread_mutex_t native; } GuestMutex;
+typedef struct MutexReport MutexReport;
+typedef struct { pthread_mutex_t native; MutexReport *report; char name[32]; } GuestMutex;
 static _Atomic size_t created, conds;
 /* Keep hot counters off shared cache lines. Slots can be reused after wrap. */
 enum Counter { Locks, Unlocks, Waits, Wakeups, Switches, NumCounters };
@@ -36,6 +38,160 @@ static size_t total(enum Counter field) {
         sum += __atomic_load_n(&stats[i].count[field], __ATOMIC_RELAXED);
     return sum;
 }
+/* bbport diagnosis: BB_MUTEX_REPORT=1: per guest mutex, every 10 s, the locks with the most
+ * waiting: name, locks and contended locks, total and longest wait, hold times (average,
+ * longest, holds over 50 us) and the game code that holds and waits on it (call sites as guest
+ * offsets: the return address of the lock call). Statistics are updated while their mutex is
+ * held, so they need no lock of their own; the report reads them racily (diagnosis). */
+uintptr_t runtime_guest_image_base(void); /* probe.c */
+enum { SITES = 6 };
+typedef struct { uint32_t site; uint32_t count; uint64_t ns, max_ns; } SiteStat;
+struct MutexReport {
+    GuestMutex *mutex; /* identity only: never read through (it may be destroyed) */
+    char name[32];
+    uint64_t acquired_ns; uint32_t depth; uint32_t holder_site;
+    uint64_t locks, contended, wait_ns, wait_max, holds, hold_ns, hold_max, long_holds;
+    SiteStat holders[SITES], waiters[SITES];
+    uint64_t wait_hist[8], hold_hist[8]; /* <1, <5, <20, <50, <200, <1000, <5000, more (us) */
+};
+static void hist_add(uint64_t *h, uint64_t ns) {
+    static const uint64_t edges[7] = {1000, 5000, 20000, 50000, 200000, 1000000, 5000000};
+    int i = 0;
+    while (i < 7 && ns >= edges[i]) ++i;
+    ++h[i];
+}
+static void hist_print(const char *what, const uint64_t *h) {
+    uint64_t n = 0;
+    for (int i = 0; i < 8; ++i) n += h[i];
+    if (!n) return;
+    static const char *labels[8] = {"<1", "1-5", "5-20", "20-50", "50-200", "200-1000", "1-5 ms", ">5 ms"};
+    printf("      %s:", what);
+    for (int i = 0; i < 8; ++i) if (h[i]) printf(" %s us %.1f%%", labels[i], 100.0 * h[i] / n);
+    printf("\n");
+}
+static int mreport_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("BB_MUTEX_REPORT") != NULL;
+    return on;
+}
+static _Thread_local uint32_t tl_site;
+/* The game's call site: set at each exported entry when its return address is guest code (a
+ * POSIX wrapper calling the same functions inside keeps the game's site). */
+#define NOTE_SITE() do { if (mreport_on()) note_site((uintptr_t)__builtin_return_address(0)); } while (0)
+static void note_site(uintptr_t ret) {
+    const uintptr_t base = runtime_guest_image_base();
+    if (base && ret - base < 0x20000000) tl_site = (uint32_t)(ret - base);
+}
+static uint64_t report_now(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+static pthread_mutex_t report_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static MutexReport **report_registry; static size_t report_count, report_capacity;
+static MutexReport *report_of(GuestMutex *m) {
+    if (m->report) return m->report;
+    MutexReport *r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    r->mutex = m;
+    memcpy(r->name, m->name, sizeof(r->name));
+    pthread_mutex_lock(&report_registry_lock);
+    if (report_count == report_capacity) {
+        const size_t n = report_capacity ? report_capacity * 2 : 256;
+        MutexReport **grown = realloc(report_registry, n * sizeof(*grown));
+        if (grown) { report_registry = grown; report_capacity = n; }
+    }
+    if (report_count < report_capacity) report_registry[report_count++] = r;
+    pthread_mutex_unlock(&report_registry_lock);
+    m->report = r;
+    return r;
+}
+static void site_add(SiteStat *sites, uint32_t site, uint64_t ns) {
+    int slot = -1, least = 0;
+    for (int i = 0; i < SITES; ++i) {
+        if (sites[i].count && sites[i].site == site) { slot = i; break; }
+        if (sites[i].ns < sites[least].ns) least = i;
+    }
+    if (slot < 0) { slot = least; sites[slot] = (SiteStat){site, 0, 0, 0}; }
+    ++sites[slot].count; sites[slot].ns += ns;
+    if (ns > sites[slot].max_ns) sites[slot].max_ns = ns;
+}
+static void report_print_sites(const char *what, SiteStat *sites, double secs) {
+    SiteStat sorted[SITES]; memcpy(sorted, sites, sizeof(sorted));
+    for (int i = 0; i < SITES; ++i) for (int j = i + 1; j < SITES; ++j)
+        if (sorted[j].ns > sorted[i].ns) { SiteStat t = sorted[i]; sorted[i] = sorted[j]; sorted[j] = t; }
+    for (int i = 0; i < 3 && sorted[i].count; ++i)
+        printf("      %s at +0x%x: %.0f/s, %.1f us avg, %.0f us max, %.2f ms/s\n", what, sorted[i].site,
+               sorted[i].count / secs, sorted[i].ns / 1e3 / sorted[i].count, sorted[i].max_ns / 1e3,
+               sorted[i].ns / 1e6 / secs);
+}
+static void report_maybe_print(uint64_t now) {
+    static uint64_t window;
+    uint64_t start = __atomic_load_n(&window, __ATOMIC_RELAXED);
+    if (!start) { __atomic_compare_exchange_n(&window, &start, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
+    if (now - start < 10000000000ull) return;
+    if (!__atomic_compare_exchange_n(&window, &start, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    const double secs = (now - start) / 1e9;
+    pthread_mutex_lock(&report_registry_lock);
+    MutexReport *top[12] = {0};
+    for (size_t i = 0; i < report_count; ++i) {
+        MutexReport *r = report_registry[i];
+        for (int k = 0; k < 12; ++k) {
+            if (!top[k] || r->wait_ns + r->hold_ns / 64 > top[k]->wait_ns + top[k]->hold_ns / 64) {
+                memmove(&top[k + 1], &top[k], (11 - k) * sizeof(top[0]));
+                top[k] = r; break;
+            }
+        }
+    }
+    printf("Mutex report over %.1f s (%zu mutexes): the most waited on\n", secs, report_count);
+    for (int k = 0; k < 12 && top[k] && (top[k]->locks || top[k]->holds); ++k) {
+        MutexReport *r = top[k];
+        printf("  mutex %p '%s': %.0f locks/s, %.1f%% contended, wait %.2f ms/s (max %.0f us); "
+               "held %.2f ms/s, %.1f us avg, %.0f us max, %.0f/s over 50 us\n",
+               (void *)r->mutex, r->name, r->locks / secs,
+               r->locks ? 100.0 * r->contended / r->locks : 0.0, r->wait_ns / 1e6 / secs, r->wait_max / 1e3,
+               r->hold_ns / 1e6 / secs, r->holds ? r->hold_ns / 1e3 / r->holds : 0.0, r->hold_max / 1e3,
+               r->long_holds / secs);
+        report_print_sites("held by", r->holders, secs);
+        report_print_sites("waited on", r->waiters, secs);
+        hist_print("waits", r->wait_hist);
+        hist_print("holds", r->hold_hist);
+    }
+    for (size_t i = 0; i < report_count; ++i) {
+        MutexReport *r = report_registry[i];
+        r->locks = r->contended = r->wait_ns = r->wait_max = 0;
+        r->holds = r->hold_ns = r->hold_max = r->long_holds = 0;
+        memset(r->holders, 0, sizeof(r->holders)); memset(r->waiters, 0, sizeof(r->waiters));
+        memset(r->wait_hist, 0, sizeof(r->wait_hist)); memset(r->hold_hist, 0, sizeof(r->hold_hist));
+    }
+    pthread_mutex_unlock(&report_registry_lock);
+    fflush(stdout);
+}
+/* After the lock is ours (waited_ns: 0 when it was free). */
+static void report_acquired(GuestMutex *m, uint64_t waited_ns) {
+    MutexReport *r = report_of(m);
+    if (!r) return;
+    ++r->locks;
+    if (waited_ns) {
+        ++r->contended; r->wait_ns += waited_ns;
+        if (waited_ns > r->wait_max) r->wait_max = waited_ns;
+        site_add(r->waiters, tl_site, waited_ns);
+        hist_add(r->wait_hist, waited_ns);
+    }
+    if (r->depth++ == 0) { r->acquired_ns = report_now(); r->holder_site = tl_site; }
+}
+/* Before the lock is released (an unlock, or a condition wait giving it up). */
+static void report_releasing(GuestMutex *m) {
+    MutexReport *r = m->report;
+    if (!r || !r->depth || --r->depth) return;
+    const uint64_t now = report_now(), held = now - r->acquired_ns;
+    ++r->holds; r->hold_ns += held;
+    if (held > r->hold_max) r->hold_max = held;
+    if (held > 50000) ++r->long_holds;
+    site_add(r->holders, r->holder_site, held);
+    hist_add(r->hold_hist, held);
+    report_maybe_print(now);
+}
+
 void runtime_count_switch(void) { count_event(Switches); BBP_ADD(fiber_switches,1); }
 size_t runtime_switch_count(void) { return total(Switches); }
 
@@ -73,12 +229,12 @@ static ABI int32_t attr_destroy(GuestAttr **attr) {
     free(*attr); *attr = NULL; return 0;
 }
 static ABI int32_t mutex_init(GuestMutex **out, GuestAttr **attr, const char *name) {
-    (void)name;
     if (!out || (attr && !*attr)) return orbis_error(EINVAL);
     int type = attr ? (*attr)->type : 1;
     if (type < 1 || type > 4) return orbis_error(EINVAL);
-    GuestMutex *mutex = malloc(sizeof(*mutex));
+    GuestMutex *mutex = calloc(1, sizeof(*mutex));
     if (!mutex) return orbis_error(ENOMEM);
+    if (name) snprintf(mutex->name, sizeof(mutex->name), "%s", name);
     pthread_mutexattr_t native_attr;
     int e = pthread_mutexattr_init(&native_attr);
     if (e) { free(mutex); return orbis_error(e); }
@@ -152,9 +308,25 @@ static int spin_for_mutex(pthread_mutex_t *native) {
     }
 }
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
+    NOTE_SITE();
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     pthread_mutex_t *native = &(*mutex)->native;
+    if (mreport_on()) {
+        int r = pthread_mutex_trylock(native);
+        uint64_t waited = 0;
+        if (r == EBUSY) {
+            const uint64_t start = report_now();
+            r = spin_for_mutex(native);
+            if (r == EBUSY) r = pthread_mutex_lock(native);
+            waited = report_now() - start;
+            if (!waited) waited = 1;
+        }
+        if (!r) report_acquired(*mutex, waited);
+        e = orbis_error(r);
+        if (!e) count_event(Locks);
+        return e;
+    }
     if (bbp_detail) {
         /* Profiling (docs/profiling.md): a free mutex is a fast lock; a held one is timed until
          * it is ours (mutex_spun: the spin got it). trylock then lock gives the same results as
@@ -185,15 +357,18 @@ static ABI int32_t mutex_lock(GuestMutex **mutex) {
     return e;
 }
 static ABI int32_t mutex_trylock(GuestMutex **mutex) {
+    NOTE_SITE();
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     e = orbis_error(pthread_mutex_trylock(&(*mutex)->native));
     if (!e) count_event(Locks);
+    if (!e && mreport_on()) report_acquired(*mutex, 0);
     return e;
 }
 static ABI int32_t mutex_unlock(GuestMutex **mutex) {
     if (!mutex || (uintptr_t)*mutex == 2) return orbis_error(EINVAL);
     if ((uintptr_t)*mutex < 2) return orbis_error(EPERM);
+    if (mreport_on()) report_releasing(*mutex);
     int32_t e = orbis_error(pthread_mutex_unlock(&(*mutex)->native));
     if (!e) count_event(Unlocks);
     return e;
@@ -214,12 +389,14 @@ static int deadline_after(struct timespec *end, uint64_t usec) {
 }
 static int32_t timed_error(int e) { return e == ETIMEDOUT ? (int32_t)UINT32_C(0x8002003c) : orbis_error(e); }
 static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
+    NOTE_SITE();
     int32_t e = ensure_mutex(mutex);
     if (e) return e;
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     e = timed_error(pthread_mutex_timedlock(&(*mutex)->native, &end));
     if (!e) count_event(Locks);
+    if (!e && mreport_on()) report_acquired(*mutex, 0);
     return e;
 }
 /* Condition variables: opaque handles over host pthread_cond (CLOCK_REALTIME,
@@ -256,10 +433,17 @@ static ABI int32_t cond_destroy(GuestCond **cond) {
     return orbis_error(e);
 }
 static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
+    NOTE_SITE();
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
     count_event(Waits);
+    if (mreport_on()) {
+        report_releasing(*mutex);
+        const int r = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+        report_acquired(*mutex, 0);
+        return orbis_error(r);
+    }
     if (bbp_detail) {
         const uint64_t start = bbp_now();
         const int r = pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
@@ -283,6 +467,12 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
     count_event(Waits);
+    if (mreport_on()) {
+        report_releasing(*mutex);
+        const int r = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+        report_acquired(*mutex, 0);
+        return timed_error(r);
+    }
     if (bbp_detail && !cond_stats_on()) {
         const uint64_t start = bbp_now();
         const int r = pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
@@ -309,6 +499,7 @@ static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struc
     return timed_error(r);
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
+    NOTE_SITE();
     struct timespec end;
     if (deadline_after(&end, usec)) return orbis_error(EINVAL);
     return cond_wait_until(cond, mutex, &end);
@@ -326,6 +517,7 @@ static ABI int32_t cond_broadcast(GuestCond **cond) {
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;
 static ABI int32_t cond_abs_timedwait(GuestCond **cond, GuestMutex **mutex, const GuestTimespec *abs) {
+    NOTE_SITE();
     if (!abs || abs->nsec < 0 || abs->nsec >= 1000000000) return orbis_error(EINVAL);
     struct timespec end = {.tv_sec = (time_t)abs->sec, .tv_nsec = (long)abs->nsec};
     return cond_wait_until(cond, mutex, &end);
@@ -347,15 +539,15 @@ static ABI int32_t posix_attr_type(GuestAttr **attr,int type) { return posix_res
 static ABI int32_t posix_attr_destroy(GuestAttr **attr) { return posix_result(attr_destroy(attr)); }
 static ABI int32_t posix_mutex_init(GuestMutex **out,GuestAttr **attr) { return posix_result(mutex_init(out,attr,NULL)); }
 static ABI int32_t posix_mutex_destroy(GuestMutex **m) { return posix_result(mutex_destroy(m)); }
-static ABI int32_t posix_mutex_lock(GuestMutex **m) { return posix_result(mutex_lock(m)); }
-static ABI int32_t posix_mutex_trylock(GuestMutex **m) { return posix_result(mutex_trylock(m)); }
+static ABI int32_t posix_mutex_lock(GuestMutex **m) { NOTE_SITE(); return posix_result(mutex_lock(m)); }
+static ABI int32_t posix_mutex_trylock(GuestMutex **m) { NOTE_SITE(); return posix_result(mutex_trylock(m)); }
 static ABI int32_t posix_mutex_unlock(GuestMutex **m) { return posix_result(mutex_unlock(m)); }
 static ABI int32_t posix_condattr_init(void **a) { return posix_result(condattr_init(a)); }
 static ABI int32_t posix_condattr_destroy(void **a) { return posix_result(condattr_destroy(a)); }
 static ABI int32_t posix_cond_init(GuestCond **c, void **a) { return posix_result(cond_init(c, a, NULL)); }
 static ABI int32_t posix_cond_destroy(GuestCond **c) { return posix_result(cond_destroy(c)); }
-static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { return posix_result(cond_wait(c, m)); }
-static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { return posix_result(cond_abs_timedwait(c, m, t)); }
+static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { NOTE_SITE(); return posix_result(cond_wait(c, m)); }
+static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { NOTE_SITE(); return posix_result(cond_abs_timedwait(c, m, t)); }
 static ABI int32_t posix_cond_signal(GuestCond **c) { return posix_result(cond_signal(c)); }
 static ABI int32_t posix_cond_broadcast(GuestCond **c) { return posix_result(cond_broadcast(c)); }
 uintptr_t runtime_mutex_resolve(const char *name) {
