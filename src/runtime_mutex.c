@@ -111,8 +111,10 @@ static int32_t ensure_mutex(GuestMutex **mutex) {
  * microseconds, and a host mutex goes straight to a futex sleep and a wake-up (context switches,
  * tens of microseconds). BB_MUTEX_SPIN_US: the spin in microseconds (default 0: off). U2 on the
  * PC (CPU-bound, 2026-12-15): 10 us caught 233 of ~360 contended locks a frame (contended 14.2%
- * -> 9.3%) but the wait hardly moved (0.62 -> 0.60 ms a frame) nor the FPS: the wait is a few
- * locks held long. Off until the phone shows a gain (spinning costs power there). Each retry is a
+ * -> 9.3%) but the wait hardly moved (0.62 -> 0.60 ms a frame) nor the FPS. With backoff, 10 and
+ * 50 us caught the same (204 vs 206 a frame) and the wait grew (0.62-0.68 -> 0.71-0.76 ms, the
+ * spin counted): the locks are released within microseconds or held far beyond 50 us, nothing
+ * between. Off until the phone shows a gain (spinning costs power there). Each retry is a
  * trylock, as the profiled path below already does: the same results for every mutex type. */
 static unsigned mutex_spin_ns(void) {
     static int ns = -1;
@@ -139,12 +141,14 @@ static uint64_t mono_ns(void) {
 static int spin_for_mutex(pthread_mutex_t *native) {
     const unsigned budget = mutex_spin_ns();
     if (!budget) return EBUSY;
+    /* Backoff: the gap between retries doubles (32 pauses, ~0.5 us, up to 512, ~8 us), so the
+     * waiting threads leave the lock's cache line to its holder; the budget bounds the total. */
     const uint64_t end = mono_ns() + budget;
-    for (unsigned round = 1;; ++round) {
-        for (int i = 0; i < 32; ++i) spin_pause();
+    for (unsigned gap = 32;; gap = gap < 512 ? gap * 2 : 512) {
+        for (unsigned i = 0; i < gap; ++i) spin_pause();
         const int r = pthread_mutex_trylock(native);
         if (r != EBUSY) return r;
-        if (!(round & 7) && mono_ns() >= end) return EBUSY;
+        if (mono_ns() >= end) return EBUSY;
     }
 }
 static ABI int32_t mutex_lock(GuestMutex **mutex) {
