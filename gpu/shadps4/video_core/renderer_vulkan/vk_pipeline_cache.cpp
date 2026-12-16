@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bb_profile.h"
+#include "bbport_settings.h"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -703,6 +704,19 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
     return it != graphics_pipelines.end() ? it->second.get() : nullptr;
 }
 
+// bbport: "Compile shaders in background" (settings async_shaders), read live.
+static bool AsyncShadersOn() {
+    static const int index = [] {
+        for (int e = 0; e < BbSettings::EffectCount; ++e) {
+            if (std::strcmp(BbSettings::Effects[e].key, "async_shaders") == 0) {
+                return e;
+            }
+        }
+        return -1;
+    }();
+    return index >= 0 && BbSettings::Get().effects[index].load(std::memory_order_relaxed);
+}
+
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared) {
     EnsureWarm();
@@ -728,6 +742,39 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // repeating the compile.
     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
     const u64 claim_id = pipeline_hash ^ PipelineClaimTag;
+    // bbport: "Compile shaders in background": the draw is skipped instead of waiting; a
+    // pipeline nobody builds yet goes to async_thread. Not before the preload is done, and only
+    // with dynamic vertex input (otherwise the construction reads the draw's vertex buffers).
+    if (AsyncShadersOn() && IsWarm() && instance.IsVertexInputDynamicState()) {
+        BBP_ADD(async_skips, 1);
+        if (!TryClaim(claim_id)) {
+            return nullptr; // a worker or async_thread is building it
+        }
+        auto job = std::make_unique<AsyncJob>();
+        job->key = sel.graphics_key;
+        job->hash = pipeline_hash;
+        job->claim_id = claim_id;
+        for (u32 i = 0; i < MaxShaderStages; ++i) {
+            if (sel.infos[i]) {
+                job->info_copies[i] = *sel.infos[i];
+                job->program_infos[i] = sel.infos[i];
+            }
+        }
+        job->runtime_infos = sel.runtime_infos;
+        job->modules = sel.modules;
+        job->fetch_shader = sel.fetch_shader;
+        sel.fetch_shader.reset();
+        {
+            std::scoped_lock lock{async_mutex};
+            async_jobs.push_back(std::move(job));
+            if (!async_thread.joinable()) {
+                async_thread = std::jthread([this](std::stop_token stop) { AsyncLoop(stop); });
+            }
+        }
+        async_cv.notify_one();
+        BBP_ADD(async_queued, 1);
+        return nullptr;
+    }
     AcquireClaim(claim_id);
     {
         std::shared_lock lock{pipelines_mutex};
@@ -1305,6 +1352,65 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
     return module;
+}
+
+bool PipelineCache::TryClaim(u64 id) {
+    std::scoped_lock lock{claim_mutex};
+    return claims.insert(id).second;
+}
+
+void PipelineCache::AsyncLoop(std::stop_token stop) {
+    Common::SetCurrentThreadName("bb:AsyncShader");
+    BbThreads::MakeBelowNormal(); // yields to the game's threads, not starved by them
+    while (true) {
+        std::unique_ptr<AsyncJob> job;
+        {
+            std::unique_lock lock{async_mutex};
+            if (!async_cv.wait(lock, stop, [this] { return !async_jobs.empty(); })) {
+                return; // stop requested
+            }
+            job = std::move(async_jobs.front());
+            async_jobs.pop_front();
+        }
+        BuildAsync(*job);
+    }
+}
+
+void PipelineCache::BuildAsync(AsyncJob& job) {
+    std::array<const Shader::Info*, MaxShaderStages> infos{};
+    for (u32 i = 0; i < MaxShaderStages; ++i) {
+        infos[i] = job.info_copies[i] ? &*job.info_copies[i] : nullptr;
+    }
+    // A guest buffer read during the construction may be unmapped by now: the pipeline is left
+    // unbuilt (its draws come back here).
+    sigjmp_buf recover;
+    if (sigsetjmp(recover, 0)) {
+        runtime_fault_recover = nullptr;
+        ReleaseClaim(job.claim_id);
+        return;
+    }
+    runtime_fault_recover = &recover;
+    {
+        CompileTimer timer{"gpipe-async-w", job.hash, job.key.motion_vectors};
+        GraphicsPipeline::SerializationSupport sdata{};
+        auto pipeline = std::make_unique<GraphicsPipeline>(
+            instance, scheduler, desc_heap, profile, job.key, *pipeline_cache, infos,
+            job.runtime_infos, job.fetch_shader, job.modules, sdata, false);
+        if (!pipeline->IsValid()) {
+            std::unique_lock lock{pipelines_mutex};
+            graphics_pipelines.try_emplace(job.key, nullptr);
+        } else {
+            pipeline->RebindStages(job.program_infos);
+            RegisterPipelineData(job.key, job.hash, sdata);
+            num_new_pipelines.fetch_add(1, std::memory_order_relaxed);
+            driver_cache_dirty.fetch_add(1, std::memory_order_relaxed);
+            std::unique_lock lock{pipelines_mutex};
+            graphics_pipelines.try_emplace(job.key, std::move(pipeline));
+        }
+    }
+    runtime_fault_recover = nullptr;
+    ReleaseClaim(job.claim_id);
+    BBP_ADD(async_built, 1);
 }
 
 void PipelineCache::AcquireClaim(u64 id) {

@@ -39,6 +39,7 @@ inline constexpr Effect Effects[] = {
     {"effect_sun_shadows", "Sun shadows (off: no direct sunlight either)", true},
     {"effect_ssr", "SSR reflections (not in the original)", false},
     {"skip_intro", "Skip intro videos", false},
+    {"async_shaders", "Compile shaders in background (no stutter, brief pop-in)", false},
     {"debug_camera", "Free camera (Cross + L3)", false},
     {"debug_menu", "Debug menu (needs font files)", false},
     {"cheat_no_death", "Cheat: no death (never below 1 HP)", false},

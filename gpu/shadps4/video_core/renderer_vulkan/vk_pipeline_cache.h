@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include <optional>
+#include <deque>
 
 #include <atomic>
 #include <condition_variable>
@@ -278,10 +280,33 @@ private:
     size_t driver_cache_loaded_size = 0;
     std::jthread driver_cache_saver;
 
+    // bbport: "Compile shaders in background" (settings: async_shaders). A graphics pipeline
+    // the GPU thread misses is built on async_thread from copies of the draw's stage Infos (as
+    // the draw-preparation workers build theirs); the draws needing it, or one a worker is
+    // building, are skipped until it is ready instead of the GPU thread waiting.
+    struct AsyncJob {
+        GraphicsPipelineKey key{};
+        u64 hash = 0;
+        u64 claim_id = 0;
+        std::array<std::optional<Shader::Info>, MaxShaderStages> info_copies{};
+        std::array<const Shader::Info*, MaxShaderStages> program_infos{};
+        std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+        std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+    };
+    bool TryClaim(u64 id);
+    void AsyncLoop(std::stop_token stop);
+    void BuildAsync(AsyncJob& job);
+    std::mutex async_mutex;
+    std::condition_variable_any async_cv;
+    std::deque<std::unique_ptr<AsyncJob>> async_jobs;
+
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,
                    std::vector<std::variant<GraphicsPipelineKey, ComputePipelineKey>>>
         module_related_pipelines;
+
+    std::jthread async_thread; ///< last: stopped and joined before the members it uses go
 };
 
 /// bbport: the process is about to end: saves the driver's pipeline cache, flushes the queued blobs.

@@ -16,6 +16,9 @@
     X(mutex_wait_ns) \
     X(mutex_slow) \
     X(mutex_spun) \
+    X(async_skips) \
+    X(async_queued) \
+    X(async_built) \
     X(cond_waits) \
     X(cond_wait_ns) \
     X(cond_wakeups) \
