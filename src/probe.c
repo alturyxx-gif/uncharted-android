@@ -76,7 +76,7 @@ static int entered_game;
 static int gpu_enabled;
 int vulkan_smoke(void);
 
-static void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+static _Noreturn void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
     if (fread(b, 1, 8, f) != 8) fail("truncated boot file");
@@ -1806,7 +1806,7 @@ static void reserve_thunk_arena(size_t image_size) {
 #if defined(__x86_64__) && !defined(_WIN32)
 /* AOT inputs (BB_AOT_DUMP, made on the PC): image.bin (the mapped image), arena.bin (the used part of the thunk arena) and inputs.txt
  * (addresses, code segments, varying slots with their values). See docs/AOT_RUNTIME_PLAN.md. */
-static void aot_dump_inputs(const char *dir, const char *image_path, uint64_t size, const Segment *segs, uint64_t nsegs,
+static int aot_dump_inputs(const char *dir, const char *image_path, uint64_t size, const Segment *segs, uint64_t nsegs,
                             uint64_t entry) {
     char path[4096];
     mkdir(dir, 0755);
@@ -1818,12 +1818,14 @@ static void aot_dump_inputs(const char *dir, const char *image_path, uint64_t si
         ok = fseek(f, (long)segs[i].address, SEEK_SET) == 0 &&
              fwrite(image + segs[i].address, 1, segs[i].size, f) == segs[i].size;
     if (ok) ok = ftruncate(fileno(f), (off_t)size) == 0;
-    if (f) fclose(f);
-    if (!ok) { printf("AOT dump: cannot write %s\n", path); return; }
+    if (f && fclose(f)) ok = 0;
+    if (!ok) { printf("AOT dump: cannot write %s\n", path); return 0; }
     snprintf(path, sizeof path, "%s/arena.bin", dir);
-    if ((f = fopen(path, "wb"))) { if (thunk_arena_used) fwrite(thunk_arena, 1, thunk_arena_used, f); fclose(f); }
+    if (!(f = fopen(path, "wb"))) return 0;
+    ok = !thunk_arena_used || fwrite(thunk_arena, 1, thunk_arena_used, f) == thunk_arena_used;
+    if (fclose(f) || !ok) return 0;
     snprintf(path, sizeof path, "%s/inputs.txt", dir);
-    if (!(f = fopen(path, "w"))) return;
+    if (!(f = fopen(path, "w"))) return 0;
     fprintf(f, "image_path %s\nimage_base %#" PRIx64 "\nimage_size %#" PRIx64 "\nentry %#" PRIx64 "\n", image_path,
             (uint64_t)(uintptr_t)image, size, entry);
     fprintf(f, "arena_base %#" PRIx64 "\narena_used %#zx\nthunk_placed_by_search %d\n",
@@ -1874,10 +1876,12 @@ static void aot_dump_inputs(const char *dir, const char *image_path, uint64_t si
         }
         printf("AOT dump: %zu thunks, %zu entry points for the compiler\n", thunk_alloc_count, entries);
     }
-    fclose(f);
+    ok = !ferror(f);
+    if (fclose(f) || !ok) return 0;
     printf("AOT dump: %s (image %#" PRIx64 " bytes at %p, thunk arena %#zx bytes at %p, %zu varying slots%s)\n", dir, size,
            (void *)image, thunk_arena_used, (void *)thunk_arena, varying_count,
            thunk_placed_by_search ? ", some thunks placed by search" : "");
+    return 1;
 }
 #endif
 static unsigned char *near_image_memory(size_t size) {
@@ -1996,6 +2000,24 @@ static size_t find_pattern(Segment *segments, uint64_t ns, const char *pattern, 
     }
     return matches;
 }
+/* The desktop preparation tool can emit the phone's patch layout without starting the game. */
+static int android_patch_layout(void) {
+#if defined(__aarch64__)
+    return 1;
+#elif !defined(_WIN32)
+    return getenv("BB_AOT_DUMP_ONLY") && getenv("BB_AOT_ANDROID_PATCHES");
+#else
+    return 0;
+#endif
+}
+/* Android-specific scheduler defaults also apply when preparing its image on a PC. */
+static int android_patch_defaults(void) {
+#ifdef __ANDROID__
+    return 1;
+#else
+    return android_patch_layout() && getenv("BB_AOT_DUMP_ONLY");
+#endif
+}
 static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t image_size) {
     size_t count=0;
     const RuntimeGuestCallback *callbacks=runtime_guest_callbacks(&count);
@@ -2015,10 +2037,8 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
     for (size_t i=0;i<count;++i) {
         const RuntimeGuestCallback *c=&callbacks[i];
         if (skip && *skip && strstr(c->name,skip)) continue;
-#if !defined(__x86_64__)
-        /* g2-arm64: no mouse camera on the device (its touch pad has its own path) */
-        if (c->callback && strstr(c->name,"(mouse)")) { skipped[i]=1; continue; }
-#endif
+        /* No mouse camera on Android (its touch pad has its own path). */
+        if (android_patch_layout() && c->callback && strstr(c->name,"(mouse)")) { skipped[i]=1; continue; }
         uint64_t found=0;
         size_t length=0, matches=find_pattern(segments,ns,c->pattern,&found,&length);
         if (matches>1) { printf("Callbacks: %s: %zu matches, not installed\n",c->name,matches); continue; }
@@ -2498,7 +2518,6 @@ static ABI void u1_sticky_step(float dt) {
         *u1_damp_w=powf(u1_damp_w0,scale);
     }
 }
-#if !defined(__x86_64__)
 /* g2-arm64: the thunk cannot call a host (ARM64) function by its address; the port's bridge
  * (guest_host_function) carries the integer registers, so the step's dt travels as its bits. */
 static ABI void u1_sticky_step_bits(uint32_t bits) {
@@ -2506,7 +2525,6 @@ static ABI void u1_sticky_step_bits(uint32_t bits) {
     memcpy(&dt,&bits,sizeof(dt));
     u1_sticky_step(dt);
 }
-#endif
 static void patch_u1_sticky(uint64_t image_size) {
     const char *env=getenv("BB_U1_STICKY"), *settle_env=getenv("BB_U1_SETTLE"), *damping_env=getenv("BB_U1_DAMPING");
     const int sticky=!(env && env[0]=='0'), settle=!(settle_env && settle_env[0]=='0'),
@@ -2565,17 +2583,15 @@ static void patch_u1_sticky(uint64_t image_size) {
         t[k++]=0xf3; if (n>=8) t[k++]=0x44; t[k++]=0x0f; t[k++]=0x7f;  /* movdqu [rsp+disp32], xmmN */
         t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
     }
-#if defined(__x86_64__)
-    /* the host is x86-64: called with dt in xmm0 (natively the guest calls it directly; under BB_CPU=aot it has to be
-     * registered like every host function the guest calls) */
-    const uintptr_t host=guest_cpu_emulated() ? guest_host_function((const void *)u1_sticky_step,"u1_sticky_step",GUEST_ABI_SYSV)
-                                              : (uintptr_t)u1_sticky_step;
-#else
-    /* g2-arm64: through the bridge, dt's bits in edi (the xmm saves above leave xmm0 as it was). */
-    const uintptr_t host=guest_host_function((const void *)u1_sticky_step_bits,"u1_sticky_step",GUEST_ABI_SYSV);
-    if (!host) return;
-    t[k++]=0xc5; t[k++]=0xf9; t[k++]=0x7e; t[k++]=0xc7;  /* vmovd edi, xmm0 */
-#endif
+    uintptr_t host;
+    if (android_patch_layout()) {
+        host=guest_host_function((const void *)u1_sticky_step_bits,"u1_sticky_step",GUEST_ABI_SYSV);
+        if (!host) return;
+        t[k++]=0xc5; t[k++]=0xf9; t[k++]=0x7e; t[k++]=0xc7;  /* vmovd edi, xmm0 */
+    } else {
+        host=guest_cpu_emulated() ? guest_host_function((const void *)u1_sticky_step,"u1_sticky_step",GUEST_ABI_SYSV)
+                                  : (uintptr_t)u1_sticky_step;
+    }
     emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)host); /* movabs rax, u1_sticky_step */
     t[k++]=0xff; t[k++]=0xd0;                            /* call rax: u1_sticky_step(xmm0) */
     for (int n=0;n<16;++n) {
@@ -2616,15 +2632,16 @@ extern _Thread_local int runtime_ndgi_open; /* runtime_fiber.c */
 static uint64_t job_lock_try;
 static unsigned job_lock_wait_ms=250;
 static volatile long job_lock_fallbacks;
+static uint8_t job_lock_le[2];
 #if !defined(__x86_64__)
 /* g2-arm64: the game's try function is x86 code, so its two tests run here: mode 1 is a signed
  * value <= target (setle), mode 0 value == target (sete, setle with the recipes' robust counter
  * waits, 5fe325c), any other mode fails; job_lock_tests reads which from the function's bytes. */
-static uint8_t job_lock_le[2];
 static int job_lock_ready(uint64_t value, uint64_t target, uint32_t mode) {
     if (mode>1) return 0;
     return job_lock_le[mode] ? (int64_t)value<=(int64_t)target : value==target;
 }
+#endif
 /* cmp edx,1; jne; cmp rdi,rsi; setcc al; ret; test edx,edx; jne; cmp rdi,rsi; setcc al; ret;
  * xor eax,eax; ret - 0 when the function has another shape. */
 static int job_lock_tests(const unsigned char *f) {
@@ -2637,7 +2654,6 @@ static int job_lock_tests(const unsigned char *f) {
     job_lock_le[0]=f[20]==0x9e;
     return 1;
 }
-#endif
 static ABI int job_lock_wait(uint64_t counter, uint64_t a, uint32_t b) {
     const volatile uint64_t *value=(const volatile uint64_t *)(uintptr_t)(counter+0x20);
 #if defined(__x86_64__)
@@ -2722,9 +2738,7 @@ static void patch_job_lock_wait_us(uint64_t image_size) {
     if (at<0 || try_at<0) { printf("Job wait: pattern not found, not patched\n"); return; }
     unsigned char *p=image+at;
     job_lock_try=(uint64_t)(uintptr_t)(image+try_at);
-#if !defined(__x86_64__)
-    if (!job_lock_tests(image+try_at)) { printf("Job wait: the try function has another shape, not patched\n"); return; }
-#endif
+    if (android_patch_layout() && !job_lock_tests(image+try_at)) { printf("Job wait: the try function has another shape, not patched\n"); return; }
     const uint64_t done=(uint64_t)(uintptr_t)(p+31+(int8_t)p[30]);
     const uint64_t not_worker=(uint64_t)(uintptr_t)(p+35+(int8_t)p[34]);
     const uint64_t suspend_loop=(uint64_t)(uintptr_t)(p+45);
@@ -2771,9 +2785,7 @@ static void patch_job_lock_wait(uint64_t image_size) {
     unsigned char *p=image+at;
     int32_t rel; memcpy(&rel,p+11,4);
     job_lock_try=(uint64_t)(uintptr_t)(p+15+rel);
-#if !defined(__x86_64__)
-    if (!job_lock_tests(p+15+rel)) { printf("Job wait: the try function has another shape, not patched\n"); return; }
-#endif
+    if (android_patch_layout() && !job_lock_tests(p+15+rel)) { printf("Job wait: the try function has another shape, not patched\n"); return; }
     const uint64_t done=(uint64_t)(uintptr_t)(p+19+(int8_t)p[18]);
     const uint64_t not_worker=(uint64_t)(uintptr_t)(p+24+(int8_t)p[23]);
     const uint64_t suspend_loop=(uint64_t)(uintptr_t)(p+29);
@@ -2810,13 +2822,8 @@ static void patch_job_lock_wait(uint64_t image_size) {
  * thunk saves the caller-saved ones anyway and keeps the stack as the function left it. */
 static void patch_job_resume_wake(uint64_t image_size, int64_t submit_at) {
     const char *env=getenv("BB_JOB_RESUME_WAKE");
-#ifdef __ANDROID__
-    /* g2-arm64: on by default on Android (=0 off): with 2 spins the chase 29.2 -> 30.1 FPS, every
-     * pair +0.8 or more, fewer frames over 40 ms; U1 at the limit 2 x 600 s clean (2026-11-07). */
-    if (env && env[0]=='0') return;
-#else
-    if (!env || env[0]!='1') return;
-#endif
+    /* Android default: on; desktop default: off. The headless compiler input uses the target's defaults. */
+    if (android_patch_defaults() ? (env && env[0]=='0') : (!env || env[0]!='1')) return;
     /* the add path's broadcast within 0x200 bytes after its sleep-flag check:
      * mov rdi,[r14]; sub rdi,-0x80; call CondBroadcast */
     static const unsigned char bc[]={0x49,0x8b,0x3e,0x48,0x83,0xef,0x80,0xe8};
@@ -2986,11 +2993,7 @@ static void patch_job_sleep(uint64_t image_size) {
          * (100..10000) still sets it in microseconds where the code takes them. The game's spinning
          * and wait: BB_JOB_SPINS=0 BB_JOB_SLEEP_MS=10. */
         const char *spins_env=getenv("BB_JOB_SPINS");
-#ifdef __ANDROID__
-        const long spins=spins_env?strtol(spins_env,NULL,10):2;
-#else
-        const long spins=spins_env?strtol(spins_env,NULL,10):0;
-#endif
+        const long spins=spins_env?strtol(spins_env,NULL,10):(android_patch_defaults()?2:0);
         if (spins>0 && spins<1000) {
             const uint32_t n=(uint32_t)spins;
             memcpy(image+at[0]+13,&n,4);                         /* cmp r8, 1000 -> cmp r8, n */
@@ -3198,6 +3201,15 @@ int main(int argc, char **argv) {
     runtime_thread_tcb_offset();
 #endif
     int cpu_only = 0, strict_imports = 0, list_missing = 0;
+    const int aot_dump_only = getenv("BB_AOT_DUMP_ONLY") != NULL;
+    if (aot_dump_only) {
+#if defined(__x86_64__) && !defined(_WIN32)
+        if (!getenv("BB_AOT_DUMP")) fail("BB_AOT_DUMP_ONLY needs BB_AOT_DUMP=<directory>");
+        cpu_only = 1;
+#else
+        fail("BB_AOT_DUMP_ONLY requires the desktop preparation executable");
+#endif
+    }
     unsigned timeout_seconds = 10;
     const char *content_profile=NULL, *app0=NULL, *app0_update=NULL, *user_dir=NULL, *patch_file=NULL, *guest_argv_file=NULL, *trophy_dir=NULL;
     for (int i = 2; i < argc; ++i) {
@@ -3541,6 +3553,13 @@ int main(int argc, char **argv) {
         if ((segments[i].flags & 1) && entry >= segments[i].address && entry - segments[i].address < segments[i].size)
             executable_entry = 1;
     }
+#ifndef _WIN32
+    const char *cpu_backend=getenv("BB_CPU");
+    if (cpu_backend && !strcmp(cpu_backend,"aot") && !thunk_placed_by_search) {
+        for (size_t i=0;i<thunk_alloc_count;++i)
+            protect(thunk_arena+thunk_allocs[i].offset,thunk_allocs[i].size,thunk_allocs[i].data ? 4 : 5);
+    }
+#endif
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     printf("Guest image at %p\n", (void *)image);
@@ -3549,7 +3568,9 @@ int main(int argc, char **argv) {
      * (docs/AOT_RUNTIME_PLAN.md, 1.4/1.9). */
     if (getenv("BB_AOT_DUMP")) {
 #if defined(__x86_64__) && !defined(_WIN32)
-        aot_dump_inputs(getenv("BB_AOT_DUMP"), argv[1], round_page(size), segments, ns, entry);
+        const int dumped = aot_dump_inputs(getenv("BB_AOT_DUMP"), argv[1], round_page(size), segments, ns, entry);
+        if (aot_dump_only) return dumped && !thunk_placed_by_search ? 0 : 1;
+        if (!dumped) fprintf(stderr, "AOT dump failed\n");
 #endif
     }
     /* g2-arm64: FEX's code cache for this image (on unless BB_FEX_CODE_CACHE=0) and the JIT stats (BB_JIT_STATS;

@@ -1,0 +1,23 @@
+diff --git a/src/compile.cpp b/src/compile.cpp
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -1082,13 +1082,13 @@
+       cmd += " " + helperObj;
+       cmd += " -L" + bin + "/sysroot/usr/lib/aarch64-linux-android/30 -lm"; // the helpers call libm (sin, exp2, fmod ...)
+       cmd += " " + bin + "/lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a";
+-      // DT_NEEDED libbbcpu.so: the bbr_* helpers live there, and Android's linker resolves a dlopen()ed library's symbols only
+-      // against the global group (the executable, LD_PRELOAD) and the library's own DT_NEEDED tree, not against the
+-      // executable's DT_NEEDED libraries as glibc does (dlopen failed: cannot locate symbol "bbr_dispatch"). A soname stub
+-      // made here gives the entry; at run time it is the libbbcpu.so already loaded.
+-      const std::string stub = opt.soPath + ".libbbcpu-stub.so";
++      // Uncharted's Android loader exports bbr_* from libmain.so. Keep the original soname
++      // for the upstream bundled compiler (its prebuilt stub is libbbcpu.so).
++      const std::string runtime = opt.bundleDir.empty() ? "libmain.so" : "libbbcpu.so";
++      // The DT_NEEDED entry makes the loader's helpers visible in Android's dynamic linking scope.
++      const std::string stub = opt.soPath + "." + runtime + "-stub.so";
+       opt.workFiles.push_back(stub);
+-      const std::string mk = "nice -n 19 " + bin + "/bin/clang --target=aarch64-linux-android30 -shared -nostdlib -Wl,-soname,libbbcpu.so -x c /dev/null -o " + stub;
++      const std::string mk = "nice -n 19 " + bin + "/bin/clang --target=aarch64-linux-android30 -shared -nostdlib -Wl,-soname," + runtime + " -x c /dev/null -o " + stub;
+       if (bbrSystem(opt.bundleDir, mk) != 0) { bbrError("cannot make %s", stub.c_str()); return 1; }
+       cmd += " --no-as-needed " + stub;
+     } else {

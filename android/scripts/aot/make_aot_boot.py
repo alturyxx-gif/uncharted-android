@@ -5,8 +5,8 @@ The dump holds the image as the port runs it: relocated, with the port's code pa
 to. The compiler needs an image that does not depend on where it is mapped (bbr_image_base is set at run time; the phone
 maps the image at 0x400000 or elsewhere, the PC at 0xb00000). So every relocated slot gets its unrelocated bytes back from
 boot-linked.bin; what remains different are the port's patches, which use rel32 jumps and the immediate pool next to the
-thunks (probe.c emit_mov_imm64) and are position-independent too. The thunk arena becomes an extra executable segment at
-its fixed offset from the image, so its code is compiled with the game.
+thunks (probe.c emit_mov_imm64) and are position-independent too. The thunk allocations become extra executable segments at their fixed offsets from the image.
+Pointer pools are non-executable data, zeroed in the compiler input and populated by the live loader.
 
 Output: a BBPROBE5 file with the same header, imports and relocations as boot-linked.bin, the patched flat image, and
 the extra segment. Also <out>.json with the hashes and the layout. See docs/AOT_RUNTIME_PLAN.md (1.4, 1.9).
@@ -52,13 +52,15 @@ def parse_boot(data):
 
 
 def parse_inputs(path):
-    info = dict(segments=[], varying=[], entries=[])
+    info = dict(segments=[], varying=[], entries=[], thunk=[], pool=[])
     for line in path.read_text().splitlines():
         key, *rest = line.split()
         if key == 'segment':
             info['segments'].append(tuple(int(x, 0) for x in rest))
         elif key == 'varying':
             info['varying'].append(tuple(int(x, 0) for x in rest))
+        elif key in ('thunk', 'pool'):
+            info[key].append(tuple(int(x, 0) for x in rest))
         elif key == 'entry':
             info['entries'].append(int(rest[0], 0))
         elif key in ('image_base', 'image_size', 'entry', 'arena_base', 'arena_used', 'thunk_placed_by_search'):
@@ -156,7 +158,21 @@ def main():
     struct.pack_into('<Q', header, 8, size)
     segments = list(b['segments'])
     if d['arena_used']:
-        segments.append((arena_off, d['arena_used'], 5))  # R+X
+        # The arena contains both executable thunks and read-only pointer pools. The pools hold host
+        # addresses that are different on every run, and must never be decoded or used for discovery.
+        allocations = sorted([(a, n, 5) for a, n in d['thunk']] + [(a, n, 4) for a, n in d['pool']])
+        if not allocations:
+            raise SystemExit('the dump predates thunk/pool layout metadata; capture it again')
+        next_address = arena_off
+        for address, length, flags in allocations:
+            if address != next_address or length <= 0 or address + length > arena_off + d['arena_used']:
+                raise SystemExit('invalid or incomplete thunk/pool allocation layout')
+            next_address = address + length
+            if flags == 4:
+                image[address:next_address] = bytes(length)
+            segments.append((address, length, flags))
+        if next_address != arena_off + d['arena_used']:
+            raise SystemExit('incomplete thunk/pool allocation layout')
         if len(segments) > 64:
             raise SystemExit('too many segments')
         struct.pack_into('<Q', header, 8 + 8 * 2, len(segments))  # ns
@@ -174,11 +190,13 @@ def main():
     meta = dict(boot=str(a.boot), boot_sha256=hashlib.sha256(boot).hexdigest(), dump=str(a.dump),
                 image_size=size, arena_offset=arena_off if d['arena_used'] else None, arena_used=d['arena_used'],
                 relocations_restored=restored, patched_ranges=[[hex(o), n] for o, n in patched],
+                executable_thunks=d['thunk'], runtime_pointer_pools=d['pool'],
                 code_sha256=code.hexdigest(), out_sha256=hashlib.sha256(out).hexdigest())
     Path(str(a.out) + '.json').write_text(json.dumps(meta, indent=1) + '\n')
     # entry points the compiler cannot find itself (the port's thunks and their branch targets, the patches' code caves
     # in the image and theirs): --extra-entries
-    entries = sorted(set(d['entries']) | patch_entries(image, patched, segments))
+    entries = sorted({e for e in d['entries'] if any(a <= e < a + n for a, n, flags in segments if flags & 1)}
+                     | patch_entries(image, patched, segments))
     Path(str(a.out) + '.entries').write_text(''.join(f'{e:#x}\n' for e in entries))
     # code that does not keep the SysV callee-saved registers (a patch cave sets registers the instructions it replaced
     # set): the compiler reloads every register after a direct call into it (--abi-unsafe)
