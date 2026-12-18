@@ -203,3 +203,26 @@ Native U3 and strict x86-64 AOT both reached the title screen and the saved Cart
 | AOT stops / missing-code logs | 0 / 0 |
 
 The raw captures, timestamp boundaries, local configurations, logs and screenshots are retained under `out/aot-u3/validation/`. These results establish strict PC AOT execution of the tested checkpoint, with observed movement and audio decoding. Audio listening, later gameplay progression, the opening fight and ARM64 Android validation remain outstanding. The U2 and U3 scenes differ and the measured results do not establish a speedup over native x86 or FEX.
+
+## Uncapped native x86 versus x86 AOT comparison (2026-12-18)
+
+One 60-second gameplay-only interval per combination, in the U2 train-hanging checkpoint and U3 Cartagena museum checkpoint, on the Intel Core i5-11500 / NVIDIA GTX 1660 SUPER desktop. For both modes of each game, use an isolated copy of the same original save and the same scene-specific warm shader cache, 1280x720 internal resolution, identical renderer settings, frame generation off, `fps_limit=0` / `BB_FPS_LIMIT=0`, 480 Hz guest vblank, and detailed JSONL profiling. Disable AOT-only host-call tracing/dumps and use audio trace level 1 in both modes. Start the timestamped interval only after the scene music has opened, a 15-second settling period has elapsed and a screenshot verifies that the actual level is visible. Leave inputs and camera unchanged during the interval. Verify the end screenshot before stopping each process. All four runs had zero input events, shader compilation events, dropped profiler records, or AOT stops. No missing-code logs were generated.
+
+| Metric | U2 native x86 | U2 x86 AOT | U3 native x86 | U3 x86 AOT |
+|---|---:|---:|---:|---:|
+| Gameplay measurement time (s) | 60.017 | 60.017 | 60.017 | 60.018 |
+| Native frame events | 11,164 | 7,407 | 7,374 | 6,741 |
+| Average FPS | 186.01 | 123.42 | 122.87 | 112.32 |
+| AOT FPS change | — | -33.65% | — | -8.59% |
+| 1% low FPS | 115.95 | 73.53 | 92.32 | 85.09 |
+| 0.1% low FPS | 102.69 | 66.72 | 88.03 | 78.57 |
+| P50 frame interval (ms) | 6.19 | 8.34 | 8.33 | 8.34 |
+| P95 frame interval (ms) | 6.42 | 10.58 | 10.47 | 10.65 |
+| P99 frame interval (ms) | 8.45 | 12.64 | 10.65 | 11.31 |
+| Longest frame interval (ms) | 12.70 | 16.78 | 12.69 | 13.11 |
+| GPU busy per frame, mean (ms) | 3.165 | 3.153 | 3.175 | 3.148 |
+| Process CPU utilization (equivalent logical cores) | 5.23 | 4.01 | 5.35 | 6.31 |
+| Aggregate CPU time per frame (core-ms) | 28.09 | 32.52 | 43.57 | 56.22 |
+| Mean RSS (MiB) | 2,716 | 2,828 | 3,426 | 3,461 |
+
+Aggregate CPU time per frame is process CPU time divided by frame throughput; it includes renderer and host service threads. It rose by 15.8% for U2 and 29.0% for U3. The similar GPU busy times and higher aggregate CPU cost are consistent with CPU-side execution overhead. These are single desktop samples per mode, with no thermal/power measurements or run-to-run variance estimate. Native x86 executes the PS4 instructions directly on an x86 CPU, so these numbers quantify overhead of the PC x86 AOT implementation; evaluation of the production ARM64 AOT architecture will require a warm-cache FEX comparison on Android. Raw captures, interval markers, settings, metrics JSON, screenshots, and the benchmark/analysis scripts are saved locally under ignored `out/aot-comparison-uncapped/`.
