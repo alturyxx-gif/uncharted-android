@@ -49,28 +49,41 @@ static int aot_is_host(uint64_t target) {
         if (!f) return 0;
     }
 }
-/* aot_x86_call(fn, gpr6, xmm8, stack16, out4): rdi rsi rdx rcx r8 r9 = gpr6[], xmm0..7 = xmm8[], 16 stack words from
+/* aot_x86_call(fn, gpr6, xmm8, stack16, out4, ms_abi): ABI argument registers = gpr6[], xmm0..7 = xmm8[], 16 stack words from
  * stack16 (the guest's arguments above its return address: a SysV or Microsoft x64 callee finds them where the guest put
  * them, shadow space included), then out = {rax, rdx, xmm0 low, xmm1 low}. */
-void aot_x86_call(uint64_t fn, const uint64_t *gpr6, const uint64_t (*xmm8)[2], const uint64_t *stack16, uint64_t *out);
+void aot_x86_call(uint64_t fn, const uint64_t *gpr6, const uint64_t (*xmm8)[2], const uint64_t *stack16, uint64_t *out, int ms_abi);
 __asm__(".text\n.globl aot_x86_call\naot_x86_call:\n"
         " push %rbp\n mov %rsp,%rbp\n push %rbx\n push %r12\n"
         " mov %r8,%rbx\n"            /* out */
+        " mov %r9d,%r12d\n"          /* ms_abi */
         " sub $128,%rsp\n and $-16,%rsp\n"
         " xor %eax,%eax\n"
         "1: mov (%rcx,%rax,8),%r11\n mov %r11,(%rsp,%rax,8)\n inc %eax\n cmp $16,%eax\n jne 1b\n"
         " movdqu 0(%rdx),%xmm0\n movdqu 16(%rdx),%xmm1\n movdqu 32(%rdx),%xmm2\n movdqu 48(%rdx),%xmm3\n"
         " movdqu 64(%rdx),%xmm4\n movdqu 80(%rdx),%xmm5\n movdqu 96(%rdx),%xmm6\n movdqu 112(%rdx),%xmm7\n"
         " mov %rdi,%r11\n mov %rsi,%r10\n"
+        " test %r12d,%r12d\n jnz 2f\n"
         " mov 0(%r10),%rdi\n mov 8(%r10),%rsi\n mov 16(%r10),%rdx\n mov 24(%r10),%rcx\n mov 32(%r10),%r8\n mov 40(%r10),%r9\n"
         " mov $8,%eax\n"             /* varargs: vector registers in use */
-        " call *%r11\n"
+        " jmp 3f\n"
+        "2: mov 0(%r10),%rcx\n mov 8(%r10),%rdx\n mov 16(%r10),%r8\n mov 24(%r10),%r9\n"
+        "3: call *%r11\n"
         " mov %rax,0(%rbx)\n mov %rdx,8(%rbx)\n movq %xmm0,16(%rbx)\n movq %xmm1,24(%rbx)\n"
         " lea -16(%rbp),%rsp\n pop %r12\n pop %rbx\n pop %rbp\n ret\n");
 static AotHostResult aot_call_host(uint64_t target, const uint64_t *gpr, const uint64_t (*xmm)[2], const uint64_t *stack) {
-    const uint64_t g[6] = {gpr[GUEST_RDI], gpr[GUEST_RSI], gpr[GUEST_RDX], gpr[GUEST_RCX], gpr[GUEST_R8], gpr[GUEST_R9]};
+    int ms_abi=0;
+    for (unsigned i=host_slot(target);; i=(i+1)&(HOST_TABLE-1)) {
+        const uint64_t fn=__atomic_load_n(&host_table[i].fn,__ATOMIC_ACQUIRE);
+        if (fn==target) { ms_abi=host_table[i].abi==GUEST_ABI_MS; break; }
+        if (!fn) break;
+    }
+    const uint64_t g[6] = {
+        gpr[ms_abi ? GUEST_RCX : GUEST_RDI], gpr[ms_abi ? GUEST_RDX : GUEST_RSI],
+        gpr[ms_abi ? GUEST_R8 : GUEST_RDX], gpr[ms_abi ? GUEST_R9 : GUEST_RCX],
+        gpr[GUEST_R8], gpr[GUEST_R9]};
     uint64_t out[4];
-    aot_x86_call(target, g, xmm, stack, out);
+    aot_x86_call(target, g, xmm, stack, out, ms_abi);
     return (AotHostResult){out[0], out[1], out[2], out[3]};
 }
 static uint64_t aot_cpuid(uint64_t leaf, uint64_t subleaf, uint64_t *hi) {
