@@ -625,6 +625,7 @@ public class Launcher extends Activity {
         resolution = chips(graphics, RESOLUTIONS, chosenSize, tag -> {
             prefs.edit().putString("resolution", tag).apply();
             resolutionHint.setText(resolutionHint(tag));
+            refreshAotStatus();
         });
         resolutionHint = note(graphics, resolutionHint(chosenSize));
         note(graphics, "Below 1920x1080 the game itself renders at that size, through byte patches made here from your "
@@ -732,11 +733,11 @@ public class Launcher extends Activity {
             new android.app.AlertDialog.Builder(this).setTitle("Clear AOT library")
                 .setItems(new String[] {"Uncharted 1", "Uncharted 2", "Uncharted 3"}, (dialog, which) -> {
                     String gameId = "u" + (which + 1);
-                    try { AotLibrary.clear(this, gameId); refreshAotStatus(); status("Cleared " + gameId.toUpperCase(Locale.ROOT) + " AOT library"); }
+                    try { AotLibrary.clear(this, gameId, chosenResolution()); refreshAotStatus(); status("Cleared " + gameId.toUpperCase(Locale.ROOT) + " AOT library"); }
                     catch (IOException e) { status("AOT clear failed: " + e.getMessage()); }
                 }).setNegativeButton("Cancel", null).show();
         });
-        note(nativeCpu, "For now, AOT uses locally compiled CUSA02320 1.02 packages at 1280x720 on Snapdragon 8 Elite. "
+        note(nativeCpu, "For now, AOT uses locally compiled CUSA02320 1.02 packages at 960x540 or 1280x720 on Snapdragon 8 Elite. "
                         + "Import the package for each game. Missing or incompatible packages stop AOT startup.");
 
         LinearLayout advanced = collapsible(root, "Advanced", "advanced_open");
@@ -852,9 +853,9 @@ public class Launcher extends Activity {
 
     private void refreshAotStatus() {
         if (aotStatus == null) return;
-        StringBuilder b = new StringBuilder("Imported for 1280x720:");
+        StringBuilder b = new StringBuilder("Imported for " + chosenResolution() + ":");
         for (String[] game : GAMES)
-            b.append("\n").append(game[0].toUpperCase(Locale.ROOT)).append(AotLibrary.installed(this, game[0]) ? " — installed" : " — missing");
+            b.append("\n").append(game[0].toUpperCase(Locale.ROOT)).append(AotLibrary.installed(this, game[0], chosenResolution()) ? " — installed" : " — missing");
         aotStatus.setText(b.toString());
     }
 
@@ -1259,8 +1260,8 @@ public class Launcher extends Activity {
             return;
         }
         if ("aot".equals(prefs.getString("native_cpu", "fex"))) {
-            if (!"1280x720".equals(chosenResolution()) || !AotLibrary.installed(this, "u1")) {
-                status("AOT requires 1280x720 and an imported U1 package for the collection menu.");
+            if (!AotLibrary.supportsResolution(chosenResolution()) || !AotLibrary.installed(this, "u1", chosenResolution())) {
+                status("AOT requires a supported render size and a matching imported U1 package for the collection menu.");
                 return;
             }
         }

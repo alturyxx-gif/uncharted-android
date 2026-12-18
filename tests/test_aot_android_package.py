@@ -13,8 +13,9 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / 'android/scripts/aot/package_android_aot.py'
 
 
+@pytest.mark.parametrize('resolution', ['960x540', '1280x720'])
 @pytest.mark.parametrize('valid', [True, False])
-def test_android_aot_package(tmp_path, valid):
+def test_android_aot_package(tmp_path, valid, resolution):
     files = {}
     for name in ('boot', 'patch', 'compiler-input', 'elf', 'compiler'):
         files[name] = tmp_path / name
@@ -45,7 +46,7 @@ def test_android_aot_package(tmp_path, valid):
     verification.write_text(json.dumps({'passed': True, 'abi': 2, 'flags': '0x73', 'units': 1,
         'library_sha256': hashlib.sha256(library.read_bytes()).hexdigest(),
         'compiler_input_sha256': hashlib.sha256(files['compiler-input'].read_bytes()).hexdigest()}))
-    args = [sys.executable, str(SCRIPT), '--game', 'u2', '--resolution', '1280x720']
+    args = [sys.executable, str(SCRIPT), '--game', 'u2', '--resolution', resolution]
     for name, path in files.items():
         args.extend(['--' + name, str(path)])
     args += ['--prx-dir', str(modules), '--library', str(library), '--compile-log', str(log), '--verification', str(verification), str(out)]
@@ -58,5 +59,6 @@ def test_android_aot_package(tmp_path, valid):
             assert archive.namelist() == ['manifest.json', 'libbbaot.so']
             manifest = json.loads(archive.read('manifest.json'))
             assert manifest['game'] == 'u2'
+            assert manifest['resolution'] == resolution
             assert manifest['library_sha256'] == hashlib.sha256(archive.read('libbbaot.so')).hexdigest()
             assert manifest['boot_sha256'] == hashlib.sha256(files['boot'].read_bytes()).hexdigest()

@@ -19,7 +19,7 @@ def digest(path: Path) -> str:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--game', choices=['u1', 'u2', 'u3'], required=True)
-    p.add_argument('--resolution', required=True, choices=['1280x720'])
+    p.add_argument('--resolution', required=True, choices=['960x540', '1280x720'])
     p.add_argument('--boot', type=Path, required=True, help='Unmodified boot-linked.bin used by the loader')
     p.add_argument('--patch', type=Path, required=True, help='Effective resolution patch used in the dump')
     p.add_argument('--compiler-input', type=Path, required=True, help='Patched boot.bin passed to bb-recomp')
