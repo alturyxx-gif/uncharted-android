@@ -174,19 +174,24 @@ index b69f77a..3d9de16 100644
        lo.aarch64 = false; lo.hiddenUnits = false; lo.calleeSaved = j.calleeSaved; lo.resumeEntries = j.resumeEntries; lo.storeFlagsAtCalls = true;
        lo.isKnownUnit = [](uint64_t) { return false; };
 diff --git a/src/lifter.cpp b/src/lifter.cpp
-index 4a993e1..37bbb0a 100644
+index 4a993e1..53943e7 100644
 --- a/src/lifter.cpp
 +++ b/src/lifter.cpp
-@@ -138,7 +138,12 @@ HostFeatures makeHost(const std::string& profile) {
+@@ -138,7 +138,17 @@ HostFeatures makeHost(const std::string& profile) {
    if (profile == "armv8.4") return f;
    f.SupportsFlagM2 = 1; f.SupportsFRINTTS = 1; // Armv8.5 / Armv9.0 (8 Gen 2: X3, A715, A510)
    if (profile == "armv9") return f;
 -  fprintf(stderr, "unknown host profile '%s' (armv8.2, armv8.4, armv9)\n", profile.c_str());
 +  // Uncharted: Snapdragon 8 Elite (Oryon, S25 Ultra). /proc/cpuinfo: atomics lrcpc ilrcpc uscat flagm flagm2 frint fphp
 +  // asimdhp asimddp i8mm bf16 rng ecv afp rpres, no SVE. Only what the LLVM lowering handles is given to the frontend:
-+  // RNG, RPRES and AFP make FEX emit other IR (rdrand, reciprocal estimates, AFP scalar forms) that the lowering may not
++  // RNG, RPRES, AFP and FRINTTS make FEX emit other IR (rdrand, reciprocal estimates, AFP scalar forms) that the lowering may not
 +  // support; the compile summary's "units with bbr_trap" must stay 0. LLVM's own Oryon model (-mcpu=oryon-1) gets all.
-+  if (profile == "oryon") return f;
++  if (profile == "oryon") {
++    // FRINTTS makes the frontend emit Vector_FToISized, which the lowering lacks (596 trap units in U1); its other form is
++    // supported, so the frontend does not get it (LLVM's oryon-1 model still has the extension for its own code).
++    f.SupportsFRINTTS = 0;
++    return f;
++  }
 +  fprintf(stderr, "unknown host profile '%s' (armv8.2, armv8.4, armv9, oryon)\n", profile.c_str());
    exit(2);
  }
