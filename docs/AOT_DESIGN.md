@@ -161,3 +161,23 @@ Verification: `CC=clang bash build.sh` succeeded and `python -m pytest -q tests/
 After a reboot, restored the pinned reference compiler checkout and build tree from the local backup, applied performance patch 0002 to the already patched 0001 source, and rebuilt `bb-recomp`. Compiled U2 from the 1.02 linked runtime image and recorded extra entry/unsafe ranges with `--target x86_64 --host oryon --scalar-tso -O3 --reg-calls --dispatch-cache --resume-entries --verify-llvm --jobs 4 --mem-fraction 0.35 --resume`. The compiler completed all 64 shards in 510.7 seconds, with 34,497 functions, 42,466 units, zero lift failures and zero unsupported-operation trap units. The library was 166.25 MB according to the compiler (158.40 MB text), peak RSS 3.70 GB. Local artifacts are in the ignored `out/aot-u2/` directory so they survive a reboot. The converted library is private game-derived code.
 
 At 1280x720 internal resolution and a 60 FPS cap, native x86 U2 reached the title screen and the saved opening train checkpoint. The AOT run matched all 42,466 unit image hashes with zero differences. Strict AOT mode (no fallback) reached the same title screen and train scene, and scripted lateral movement moved Drake along the hanging train. During approximately two minutes of runtime there were 22 FPS log samples, predominantly 60 FPS, no AOT STOP or missing-code log, and 167 successful ATRAC9 initializations. The game opened the train-climb music stream. The native and AOT screenshots and logs are retained locally under `out/aot-u2/validation/`. Audio playback, completing the train climbing sequence, later chapters, and the Android ARM64 backend remain unverified. These frame rates are smoke-test observations under a cap, with compilation running concurrently during the native reference; they are not a controlled performance comparison.
+
+### U2 120 FPS profiled gameplay (2026-12-18)
+
+Ran the same 1280x720 opening train checkpoint for 60.022 seconds after loading, with the frame cap raised to 120, frame generation disabled, detailed JSONL profiling (`BB_PROFILE=2`, `BB_PROFILE_OVERLAY=0`, `BB_PROFILE_PATH`), audio trace level 2 and scripted lateral/climbing inputs. Stopped the game at the end of the interval. The rendered scene and movement were checked by screenshots.
+
+| Metric | PC x86-64 AOT |
+|---|---:|
+| Native frame events | 7,169 |
+| Average FPS | 119.44 |
+| 1% low / 0.1% low FPS (inverse mean of slowest intervals) | 88.56 / 72.66 |
+| P50 / P95 / P99 / P99.9 frame interval (ms) | 8.333 / 8.451 / 10.120 / 12.771 |
+| Longest frame interval (ms) | 15.06 |
+| GPU busy time, mean / P95 (ms) | 3.114 / 3.252 |
+| Process CPU utilization (equivalent logical cores) | 3.99 |
+| Mean RSS / reported peak RSS (MiB) | 2,832 / 2,982 |
+| Dropped profiling records | 0 |
+| AJM jobs / zero-output jobs with nonzero input | 42,320 / 0 |
+| AOT stops / missing-code logs | 0 / 0 |
+
+The raw capture, timestamps delimiting the gameplay interval, configuration and log are under the ignored `out/aot-u2/validation/profile120/` directory. These are one checkpoint's PC measurements with the frame cap and diagnostics enabled; Android performance and progression beyond that checkpoint remain unverified.
