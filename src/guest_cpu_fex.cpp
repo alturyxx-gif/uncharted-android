@@ -202,9 +202,32 @@ AotHostResult AotCallHost(uint64_t target, const uint64_t* gpr, const uint64_t (
   const auto* f = AotHostEntry(target);
   if (!f) Fatal("AOT host call to an unregistered veneer");
   BBP_ADD(hle_calls, 1);
+  const uint64_t prof_enter = bbp_sample64() ? bbp_now() : 0;
   // The fast mutex handlers return an integer. The generic bridge matches the FEX path.
-  if (f->mutex_call) return {static_cast<uint32_t>(f->mutex_call(reinterpret_cast<void*>(gpr[GUEST_RDI]))), 0, 0, 0};
-  return aot_arm64_call_host(f->fn, f->abi, gpr, xmm, stack);
+  AotHostResult result = f->mutex_call ? AotHostResult{static_cast<uint32_t>(f->mutex_call(reinterpret_cast<void*>(gpr[GUEST_RDI]))), 0, 0, 0}
+                                      : aot_arm64_call_host(f->fn, f->abi, gpr, xmm, stack);
+  if (prof_enter) {
+    const uint64_t ns = bbp_now() - prof_enter;
+    BBP_ADD(hle_samples, 1);
+    BBP_ADD(hle_sample_ns, ns);
+    if (bbp_deep) {
+      const uintptr_t id = (target - g_veneer_begin.load(std::memory_order_relaxed)) / kVeneerSize - 2;
+      if (id < kHleProf) {
+        auto& profile = g_hle_prof[id];
+        profile.samples.fetch_add(1, std::memory_order_relaxed);
+        profile.ns.fetch_add(ns, std::memory_order_relaxed);
+        uint64_t longest = profile.max_ns.load(std::memory_order_relaxed);
+        while (ns > longest && !profile.max_ns.compare_exchange_weak(longest, ns, std::memory_order_relaxed)) {}
+      }
+    }
+  }
+  return result;
+}
+void AotReport(void* file, uint64_t now) {
+  const AotStats stats = aot_stats();
+  std::fprintf(static_cast<FILE*>(file), "{\"type\":\"aot\",\"ns\":%llu,\"dirty_units\":%llu,\"fallbacks\":%llu,\"unwound_runs\":%llu}\n",
+               (unsigned long long)now, (unsigned long long)stats.dirty_units, (unsigned long long)stats.fallbacks,
+               (unsigned long long)stats.unwound_runs);
 }
 
 // ---- guest threads ---------------------------------------------------------------------------
@@ -1631,6 +1654,8 @@ void guest_cpu_code_cache(const char* image_path, const void* image, uint64_t si
       Fatal("initial AOT libraries require Snapdragon 8 Elite/Oryon CPU features");
     const AotHooks hooks {AotIsHost, AotCallHost, nullptr, AotCpuid, AotRdtsc, AotHostName};
     if (aot_load(lib, reinterpret_cast<uintptr_t>(image), size, &hooks)) Fatal("AOT library rejected");
+    if (bbp_detail) bbp_add_reporter(AotReport);
+    if (bbp_deep) bbp_add_reporter(HleReport);
     return;
   }
   if (!g_context || (!g_image.on && !g_jit_stats)) return;

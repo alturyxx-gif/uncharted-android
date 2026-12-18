@@ -31,6 +31,8 @@ typedef struct {
 /* Loads the library and checks it against the image the port runs (mapped at `image_base`, `image_size` bytes). 0: on. */
 int aot_load(const char *path, uintptr_t image_base, uint64_t image_size, const AotHooks *hooks);
 int aot_active(void);
+typedef struct { uint64_t dirty_units, fallbacks, unwound_runs; } AotStats;
+AotStats aot_stats(void);
 
 /* The guest_cpu.h calls, for the current thread. */
 uint64_t aot_call(uintptr_t entry, const uint64_t *args, unsigned count, void *stack_top);

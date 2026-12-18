@@ -418,6 +418,10 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
 }
 
 extern "C" int aot_active(void) { return E.on; }
+extern "C" AotStats aot_stats(void) {
+    return {E.dirty_units.load(std::memory_order_relaxed), E.fallbacks.load(std::memory_order_relaxed),
+            E.unwound_runs.load(std::memory_order_relaxed)};
+}
 extern "C" void* aot_thread_state(void) { return &Current()->s; }
 
 extern "C" void aot_set_gs_base(uint64_t base) {
