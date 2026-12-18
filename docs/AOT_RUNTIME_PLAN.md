@@ -110,8 +110,8 @@ Missing code: an address with no unit (a gap the discovery did not find, code wr
 
 ## Step 4: the phone, with a switch
 
-- Android build: both backends in the `main` target; the ARM64 libraries from `$WORK/aot-libs/` copied into the APK's native library folder by the build script, only when present (never committed).
-- Switch: a "CPU: FEX / AOT" setting in the game panel, written to `bbport.ini` and read at game start (`BB_CPU`), default FEX. A missing or rejected library falls back to FEX with a notice.
+- Android build: both backends in the `main` target. Locally compiled ARM64 libraries are imported as hashed packages into the app-private directory. The APK contains the runtime and launcher only.
+- Switch: the launcher's Native CPU section selects FEX or experimental AOT, default FEX. Resolve the active game and resolution on every game process restart. Strict mode rejects a missing, corrupted or incompatible library. The user can select FEX to collect execution context and rebuild; stateful AOT/FEX fallback is deferred until validated.
 - Profiler: record which backend runs, fallback statistics, and the AOT counters, so the dashboard can compare.
 - Then the real comparison (the plan's phase 10): the same scenes with FEX and with AOT, a fixed FPS cap, alternating order, CPU load, frame times, temperature. That also settles the open compiler questions: the Oryon scheduling model, the cost of the larger code, the inlining level.
 

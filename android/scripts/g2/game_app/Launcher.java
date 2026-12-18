@@ -102,7 +102,7 @@ public class Launcher extends Activity {
         {"1920x1080", "1920x1080", "The game's own size: no byte patches, and the slowest by far."},
     };
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "sce_sys/param.sfo"};
-    private static final int PICK_FOLDER = 1, PICK_DRIVER = 2;
+    private static final int PICK_FOLDER = 1, PICK_DRIVER = 2, PICK_AOT = 3;
     /** Where driver packages are downloaded from: the GitHub releases of the community Turnip
      *  builds (the zips the Android emulators share: meta.json and the driver library). */
     private static final String[] DRIVER_SOURCES = {
@@ -113,6 +113,7 @@ public class Launcher extends Activity {
     private File files;
     private TextView folderText, folderInfo, prepareInfo, statusText, resolutionHint, fpsHint, padHint;
     private EditText pathEdit, extraEnv;
+    private TextView aotStatus;
     private TextView profileStatus; // the profiler card (docs/profiling.md)
     private TextView aaHint;
     private Button accessButton, prepareButton, playButton;
@@ -141,6 +142,8 @@ public class Launcher extends Activity {
         if (getIntent().hasExtra("fps_limit")) prefs.edit().putString("fps_limit", getIntent().getStringExtra("fps_limit")).apply();
         if (getIntent().hasExtra("touch_pad")) prefs.edit().putString("touch_pad", getIntent().getStringExtra("touch_pad")).apply();
         if (getIntent().hasExtra("driver")) prefs.edit().putString("driver", getIntent().getStringExtra("driver")).apply();
+        String cpu = getIntent().getStringExtra("native_cpu");
+        if ("fex".equals(cpu) || "aot".equals(cpu)) prefs.edit().putString("native_cpu", cpu).apply();
         if (getIntent().hasExtra("extra_env")) // "\\n" between the lines (adb passes one string)
             prefs.edit().putString("extra_env", getIntent().getStringExtra("extra_env").replace("\\n", "\n")).apply();
         if (getIntent().hasExtra("driver_zip")) {
@@ -712,6 +715,30 @@ public class Launcher extends Activity {
         note(controls, "In the game, swipe in from the right edge (or press L3+R3) for the settings panel: upscaling, "
                      + "sharpening, effects, the pad's size and opacity.");
 
+        LinearLayout nativeCpu = card(root, "Native CPU");
+        chips(nativeCpu, new String[][] {{"fex", "FEX"}, {"aot", "AOT (experimental)"}},
+              prefs.getString("native_cpu", "fex"), tag -> prefs.edit().putString("native_cpu", tag).apply());
+        aotStatus = note(nativeCpu, "");
+        refreshAotStatus();
+        button(nativeCpu, "Import ARM64 package", v -> {
+            if (busy) return;
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("application/zip");
+            startActivityForResult(pick, PICK_AOT);
+        });
+        button(nativeCpu, "Clear imported library", v -> {
+            if (busy) return;
+            new android.app.AlertDialog.Builder(this).setTitle("Clear AOT library")
+                .setItems(new String[] {"Uncharted 1", "Uncharted 2", "Uncharted 3"}, (dialog, which) -> {
+                    String game = "u" + (which + 1);
+                    try { AotLibrary.clear(this, game); refreshAotStatus(); status("Cleared " + game.toUpperCase(Locale.ROOT) + " AOT library"); }
+                    catch (IOException e) { status("AOT clear failed: " + e.getMessage()); }
+                }).setNegativeButton("Cancel", null).show();
+        });
+        note(nativeCpu, "For now, AOT uses locally compiled CUSA02320 1.02 packages at 1280x720 on Snapdragon 8 Elite. "
+                        + "Import the package for each game. Missing or incompatible packages stop AOT startup.");
+
         LinearLayout advanced = collapsible(root, "Advanced", "advanced_open");
         accurateGpu = toggle(advanced, "Uncharted 2 and 3: accurate GPU memory", "u2_accurate_gpu", true);
         note(advanced, "Uncharted 2 reads some GPU results back (grenades, vehicle damage, the convoy of chapter 21), and "
@@ -823,10 +850,58 @@ public class Launcher extends Activity {
         return new File(dir, name);
     }
 
+    private void refreshAotStatus() {
+        if (aotStatus == null) return;
+        StringBuilder b = new StringBuilder("Imported for 1280x720:");
+        for (String[] game : GAMES)
+            b.append("\n").append(game[0].toUpperCase(Locale.ROOT)).append(AotLibrary.installed(this, game[0]) ? " — installed" : " — missing");
+        aotStatus.setText(b.toString());
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == PICK_AOT) {
+            Uri uri = data.getData();
+            AtomicBoolean cancel = new AtomicBoolean();
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(24), dp(8), dp(24), dp(4));
+            TextView detail = new TextView(this);
+            detail.setText("Reading package manifest ...");
+            box.addView(detail);
+            ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            android.app.AlertDialog progress = new android.app.AlertDialog.Builder(this).setTitle("Import ARM64 package")
+                .setView(box).setCancelable(false).setNegativeButton("Cancel", (d, w) -> cancel.set(true)).show();
+            busy = true;
+            refresh();
+            long begin = android.os.SystemClock.elapsedRealtime();
+            long[] lastPercent = {-1};
+            new Thread(() -> {
+                String message;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    String installed = AotLibrary.importPackage(this, in, cancel::get, (done, total) -> {
+                        long percent = done * 100 / total;
+                        if (percent == lastPercent[0]) return;
+                        lastPercent[0] = percent;
+                        long elapsed = android.os.SystemClock.elapsedRealtime() - begin;
+                        long remaining = done > 0 ? elapsed * (total - done) / done : 0;
+                        runOnUiThread(() -> {
+                            bar.setProgress((int) percent);
+                            detail.setText((done >> 20) + " of " + (total >> 20) + " MiB · " + (elapsed / 1000) +
+                                           " s elapsed · ~" + (remaining / 1000) + " s remaining");
+                        });
+                    });
+                    message = "AOT package imported: " + installed;
+                } catch (Exception e) { message = "AOT import failed: " + e.getMessage(); }
+                final String resultMessage = message;
+                runOnUiThread(() -> { progress.dismiss(); busy = false; refresh(); refreshAotStatus(); status(resultMessage); });
+            }).start();
+            return;
+        }
         if (request == PICK_DRIVER) {
             Uri uri = data.getData();
             status("Installing the driver package ...");
@@ -1182,6 +1257,12 @@ public class Launcher extends Activity {
         if (!prepared()) {
             status("Prepare the game's files first.");
             return;
+        }
+        if ("aot".equals(prefs.getString("native_cpu", "fex"))) {
+            if (!"1280x720".equals(chosenResolution()) || !AotLibrary.installed(this, "u1")) {
+                status("AOT requires 1280x720 and an imported U1 package for the collection menu.");
+                return;
+            }
         }
         prefs.edit().putString("extra_env", extraEnv.getText().toString()).apply();
         String dir = folder(), d = files.getAbsolutePath();

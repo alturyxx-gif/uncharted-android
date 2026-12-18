@@ -11,6 +11,7 @@ The APK contains these components:
 |---|---|---|
 | uncharted_pc (the port: loader, PS4 library replacements) | `src/`, `gpu/shim/` | GPL-2.0-or-later |
 | shadPS4 (video core, shader recompiler; vendored) | `gpu/shadps4/` (`gpu/VENDOR.txt`) | GPL-2.0-or-later |
+| Experimental AOT runtime | `src/aot/aot_core.cpp`, adapted from [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android) by ducvd89 and contributors | GPL-2.0-or-later |
 | FEXCore and its bundled libraries | `~/src/fex` (branch g2-android, patches here) | MIT; fmt (MIT), xxHash (BSD-2-Clause), jemalloc (BSD-2-Clause), Berkeley SoftFloat 3e (BSD-3-Clause), Cephes (BSD), rpmalloc (public domain or MIT), tiny-json (MIT), unordered_dense (MIT), range-v3 (BSL-1.0), cpp-optparse (MIT) |
 | Mesa Turnip (`libvulkan_freedreno.so`) with the KGSL patches | Mesa (patches here) | MIT |
 | libadrenotools (loads Turnip) | bylaws/libadrenotools | BSD-2-Clause |

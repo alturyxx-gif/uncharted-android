@@ -184,6 +184,31 @@ public class GameActivity extends SDLActivity {
                     else if (eq > 0) Os.setenv(line.substring(0, eq), line.substring(eq + 1), true);
                 }
             }
+            // Resolve the game selected by the collection menu on every process restart.
+            if ("aot".equals(getSharedPreferences("launcher", MODE_PRIVATE).getString("native_cpu", "fex"))) {
+                File patch = null;
+                for (int i = 1; i + 1 < bootArgs.size(); ++i)
+                    if ("--patches".equals(bootArgs.get(i))) patch = new File(bootArgs.get(i + 1));
+                File library;
+                try {
+                    library = AotLibrary.resolve(this, game,
+                        getSharedPreferences("launcher", MODE_PRIVATE).getString("resolution", "1280x720"),
+                        new File(bootArgs.get(0)), patch);
+                } catch (Exception e) {
+                    // SDL's native entry is started only when the activity resumes.
+                    super.onCreate(savedInstanceState);
+                    android.widget.Toast.makeText(this, "AOT startup: " + e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                    startActivity(new Intent(this, Launcher.class));
+                    finish();
+                    return;
+                }
+                Os.setenv("BB_CPU", "aot", true);
+                Os.setenv("BB_AOT_LIB", library.getAbsolutePath(), true);
+                Os.setenv("BB_AOT_MISS_LOG", d + "/aot-misses-" + game + ".log", true);
+            } else if (getSharedPreferences("launcher", MODE_PRIVATE).contains("native_cpu")) {
+                Os.unsetenv("BB_CPU");
+                Os.unsetenv("BB_AOT_LIB");
+            }
             setupProfiler(d, game);
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -293,6 +318,7 @@ public class GameActivity extends SDLActivity {
         JSONObject m = new JSONObject();
         m.put("capture", name);
         m.put("game", game);
+        m.put("cpu_backend", "aot".equals(Os.getenv("BB_CPU")) ? "aot" : "fex");
         m.put("executable", bootArgs.isEmpty() ? "" : new File(bootArgs.get(0)).getName());
         m.put("guest_argv", String.join(" ", lines(new File(d, "guest-argv.txt"), false)));
         m.put("profile_mode", mode);
