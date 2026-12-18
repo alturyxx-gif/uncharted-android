@@ -163,7 +163,9 @@ if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/l
 fi
 # runtime_ajm.c decodes MP3 with FFmpeg's libavcodec.
 read -r -a avcodec <<< "$(pkg-config --libs libavcodec libavutil)"
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c src/cpu_patch.c src/guest_cpu_native.c "${runtime[@]}" src/vulkan_smoke.c out/libatrac9.a -lm -lZydis "${gpu[@]}" "${libraries[@]}" "${avcodec[@]}" -o out/bb-probe
+# AOT core (BB_CPU=aot, docs/AOT_RUNTIME_PLAN.md): C++; its bbr_* functions are exported (-rdynamic) for the unit library.
+"${CXX:-clang++}" -std=c++20 -O2 -g -Wall -Wextra -Werror -pthread -Isrc -c src/aot/aot_core.cpp -o out/aot_core.o
+"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -no-pie "${includes[@]}" -I. -Isrc src/probe.c src/cpu_patch.c src/guest_cpu_native.c "${runtime[@]}" src/vulkan_smoke.c out/aot_core.o out/libatrac9.a -lm -lZydis "${gpu[@]}" "${libraries[@]}" "${avcodec[@]}" -lstdc++ -ldl -o out/bb-probe
 echo "Built $PWD/out/bb-probe"
 # GPU check for run.sh (live_resolution=auto): links only the Vulkan loader.
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$vulkan_headers" tools/gpu_capabilities.c "${libraries[@]}" -o out/bb-gpu-capabilities

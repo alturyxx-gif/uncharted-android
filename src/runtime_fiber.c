@@ -25,6 +25,14 @@
 #include <sys/uio.h>
 #endif
 
+/* AOT: x86-64 Linux builds both fiber implementations: native stacks (guest code on the host CPU) and guest states
+ * (guest_cpu_emulated: BB_CPU=aot runs ahead-of-time compiled code, as on ARM64). Each sceFiber entry point picks one. */
+#if defined(__x86_64__) && !defined(_WIN32)
+#define FIBER_BOTH 1
+#endif
+#if !defined(__x86_64__) || defined(FIBER_BOTH)
+#define FIBER_EMU 1
+#endif
 #define FIBER_ERROR_NULL ((int32_t)0x80590001)
 #define FIBER_ERROR_ALIGNMENT ((int32_t)0x80590002)
 #define FIBER_ERROR_RANGE ((int32_t)0x80590003)
@@ -55,7 +63,7 @@ typedef struct {
     uint64_t size_context;
     char name[32];
     uint64_t saved_rsp;      /* suspended context, 0 when the fiber starts from its entry */
-#if !defined(__x86_64__)
+#ifdef FIBER_EMU
     GuestContext saved;      /* ARM64: the suspended guest registers (valid when has_saved) */
     uint64_t *resume_out;    /* where the resumed fiber gets the argument it is run with */
 #endif
@@ -75,7 +83,12 @@ typedef struct {
 } GuestFiberInfo;
 _Static_assert(sizeof(GuestFiberInfo)==128,"OrbisFiberInfo is 128 bytes");
 
+static uint32_t context_size_check;
+static _Atomic uint64_t fibers_started;
 #if defined(__x86_64__)
+#define FiberThread NativeFiberThread
+#define fiber_thread native_fiber_thread
+#define this_thread native_this_thread
 typedef struct {
     GuestFiber *current, *previous;
     uint64_t thread_rsp;         /* the thread's context, suspended in sceFiberRun */
@@ -85,8 +98,6 @@ typedef struct {
 #endif
 } FiberThread;
 static _Thread_local FiberThread fiber_thread;
-static uint32_t context_size_check;
-static _Atomic uint64_t fibers_started;
 
 /* Not inlined: a resumed fiber may be on another thread, so the address is fetched again. */
 static __attribute__((noinline)) FiberThread *this_thread(void) {
@@ -111,7 +122,14 @@ __asm__(".text\n"
         ".globl fiber_start\nfiber_start:\n"
         " mov %rbx,%rdi\n and $-16,%rsp\n call fiber_main\n ud2\n");
 
-#else
+#undef FiberThread
+#undef fiber_thread
+#undef this_thread
+#endif
+#ifdef FIBER_EMU
+#define FiberThread EmuFiberThread
+#define fiber_thread emu_fiber_thread
+#define this_thread emu_this_thread
 /* ARM64 (guest code on FEXCore): a fiber is a guest register state. The host functions below
  * run on the host stack; switching saves the caller's guest registers (guest_context_get,
  * taken at the veneer, so a resumed fiber returns from the same sceFiber call) and makes the
@@ -123,13 +141,24 @@ typedef struct {
     uint64_t arg_on_run_to, arg_on_return;
 } FiberThread;
 static _Thread_local FiberThread fiber_thread;
-static uint32_t context_size_check;
-static _Atomic uint64_t fibers_started;
 static FiberThread *this_thread(void) { return &fiber_thread; }
+#undef FiberThread
+#undef fiber_thread
+#undef this_thread
 #endif
+/* The fiber running on this thread (either implementation). */
+static GuestFiber *current_fiber(void) {
+#if defined(FIBER_BOTH)
+    return guest_cpu_emulated() ? emu_this_thread()->current : native_this_thread()->current;
+#elif defined(__x86_64__)
+    return native_this_thread()->current;
+#else
+    return emu_this_thread()->current;
+#endif
+}
 
 int runtime_fiber_describe(char *out,size_t size,uint64_t rsp) {
-    const GuestFiber *f=this_thread()->current;
+    const GuestFiber *f=current_fiber();
     if (!f) return 0;
     uint64_t lo=(uint64_t)(uintptr_t)f->addr_context, hi=lo+f->size_context;
     int in=rsp>=lo && rsp<hi;
@@ -153,7 +182,7 @@ static void remember(GuestFiber *fiber) {
 }
 
 const char *runtime_fiber_name_here(void) {
-    const GuestFiber *f=this_thread()->current;
+    const GuestFiber *f=current_fiber();
     return f ? f->name : NULL;
 }
 
@@ -165,6 +194,9 @@ static void fatal(const char *what,const GuestFiber *fiber) {
 }
 
 #if defined(__x86_64__)
+#define FiberThread NativeFiberThread
+#define fiber_thread native_fiber_thread
+#define this_thread native_this_thread
 static void use_stack(const GuestFiber *fiber,FiberThread *t) {
 #ifdef _WIN32
     NT_TIB *tib=(NT_TIB *)NtCurrentTeb();
@@ -177,6 +209,9 @@ static void use_stack(const GuestFiber *fiber,FiberThread *t) {
     }
 #else
     (void)fiber; (void)t;
+#undef FiberThread
+#undef fiber_thread
+#undef this_thread
 #endif
 }
 
@@ -211,6 +246,9 @@ static void check_stack(const GuestFiber *fiber) {
 }
 
 #if defined(__x86_64__)
+#define FiberThread NativeFiberThread
+#define fiber_thread native_fiber_thread
+#define this_thread native_this_thread
 /* Runs first in every context that gains control: the previous fiber's context is saved. */
 static void arrived(FiberThread *t) {
     GuestFiber *previous=t->previous;
@@ -226,6 +264,9 @@ ABI __attribute__((used,noreturn)) void fiber_main(GuestFiber *fiber) {
     __builtin_unreachable();
 }
 
+#undef FiberThread
+#undef fiber_thread
+#undef this_thread
 #endif
 
 static int valid(const GuestFiber *fiber) {
@@ -301,6 +342,14 @@ _Thread_local int runtime_ndgi_open;
 #define NDGI_LEAVE() (runtime_ndgi_open=0)
 
 #if defined(__x86_64__)
+#define FiberThread NativeFiberThread
+#define fiber_thread native_fiber_thread
+#define this_thread native_this_thread
+#define fiber_run_with native_fiber_run_with
+#define fiber_run native_fiber_run
+#define fiber_switch_with native_fiber_switch_with
+#define fiber_switch native_fiber_switch
+#define fiber_return_to_thread native_fiber_return_to_thread
 static ABI int32_t fiber_run_with(GuestFiber *fiber,void *addr,uint64_t size,uint64_t arg,uint64_t *ret) {
     int32_t e=check_fiber(fiber);
     if (e) return e;
@@ -380,7 +429,29 @@ static ABI int32_t fiber_return_to_thread(uint64_t arg_on_return,uint64_t *arg_o
     return 0;
 }
 
-#else
+#undef fiber_run_with
+#undef fiber_run
+#undef fiber_switch_with
+#undef fiber_switch
+#undef fiber_return_to_thread
+#undef FiberThread
+#undef fiber_thread
+#undef this_thread
+#endif
+#ifdef FIBER_EMU
+#define FiberThread EmuFiberThread
+#define fiber_thread emu_fiber_thread
+#define this_thread emu_this_thread
+#define fiber_run_with emu_fiber_run_with
+#define fiber_run emu_fiber_run
+#define fiber_switch_with emu_fiber_switch_with
+#define fiber_switch emu_fiber_switch
+#define fiber_return_to_thread emu_fiber_return_to_thread
+#define fiber_entry_returned emu_fiber_entry_returned
+#define entry_return_address emu_entry_return_address
+#define need_context emu_need_context
+#define suspend emu_suspend
+#define resume emu_resume
 static ABI void fiber_entry_returned(void) {
     fatal("entry function returned",this_thread()->current);
 }
@@ -485,11 +556,38 @@ static ABI int32_t fiber_return_to_thread(uint64_t arg_on_return,uint64_t *arg_o
     guest_context_set(&back);
     return 0;
 }
+#undef fiber_run_with
+#undef fiber_run
+#undef fiber_switch_with
+#undef fiber_switch
+#undef fiber_return_to_thread
+#undef fiber_entry_returned
+#undef entry_return_address
+#undef need_context
+#undef suspend
+#undef resume
+#undef FiberThread
+#undef fiber_thread
+#undef this_thread
 #endif
+/* The sceFiber entry points that differ: one implementation, or (FIBER_BOTH) the one guest_cpu_emulated() says. */
+#if defined(FIBER_BOTH)
+#define PICK(name, ...) (guest_cpu_emulated() ? emu_##name(__VA_ARGS__) : native_##name(__VA_ARGS__))
+#elif defined(__x86_64__)
+#define PICK(name, ...) native_##name(__VA_ARGS__)
+#else
+#define PICK(name, ...) emu_##name(__VA_ARGS__)
+#endif
+static ABI int32_t fiber_run_with(GuestFiber *fiber,void *addr,uint64_t size,uint64_t arg,uint64_t *ret) { return PICK(fiber_run_with,fiber,addr,size,arg,ret); }
+static ABI int32_t fiber_run(GuestFiber *fiber,uint64_t arg,uint64_t *ret) { return PICK(fiber_run,fiber,arg,ret); }
+static ABI int32_t fiber_switch_with(GuestFiber *fiber,void *addr,uint64_t size,uint64_t arg,uint64_t *arg_on_run) { return PICK(fiber_switch_with,fiber,addr,size,arg,arg_on_run); }
+static ABI int32_t fiber_switch(GuestFiber *fiber,uint64_t arg,uint64_t *arg_on_run) { return PICK(fiber_switch,fiber,arg,arg_on_run); }
+static ABI int32_t fiber_return_to_thread(uint64_t arg_on_return,uint64_t *arg_on_run) { return PICK(fiber_return_to_thread,arg_on_return,arg_on_run); }
+#undef PICK
 
 static ABI int32_t fiber_get_self(GuestFiber **fiber) {
     if (!fiber) return FIBER_ERROR_NULL;
-    GuestFiber *current=this_thread()->current;
+    GuestFiber *current=current_fiber();
     if (!current) return FIBER_ERROR_PERMISSION;
     *fiber=current; return 0;
 }
@@ -549,7 +647,10 @@ void runtime_fiber_report(void) {
  * stack (its calls) and 64 bytes at rbx. Reads go through process_vm_readv: a bad pointer ends
  * the read instead of faulting. */
 void runtime_fiber_dump(void) {
-#if !defined(__x86_64__) && !defined(_WIN32)
+#if defined(FIBER_EMU) && !defined(_WIN32)
+#ifdef FIBER_BOTH
+    if (!guest_cpu_emulated()) return;
+#endif
     const uint32_t n=__atomic_load_n(&registered,__ATOMIC_ACQUIRE);
     char line[2048];
     for (uint32_t i=0;i<n && i<FIBER_REGISTRY;++i) {

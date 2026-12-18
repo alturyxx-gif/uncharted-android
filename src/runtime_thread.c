@@ -101,6 +101,7 @@ static void set_gs(void *base) {
 #else
 static void set_gs(void *base) {
 #if defined(__x86_64__)
+    if (guest_cpu_emulated()) { guest_set_gs_base((uint64_t)(uintptr_t)base); return; } /* AOT: in the guest state */
     if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); runtime_quit(21); }
 #else
     guest_set_gs_base((uint64_t)(uintptr_t)base); /* GS base of this thread's guest context */
@@ -321,9 +322,7 @@ void runtime_set_guest_fpu(void) {
 }
 static void *host_start(void *p) {
     GuestThread *t=p;
-#if !defined(__x86_64__)
-    guest_set_stack(t->guest_stack_top);
-#endif
+    if (guest_cpu_emulated()) guest_set_stack(t->guest_stack_top);
     attach(t);
     set_host_name(t->name);
     runtime_set_guest_fpu();
@@ -361,7 +360,10 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
 #else
     void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
 #if defined(__x86_64__)
-    if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
+    if (guest_cpu_emulated()) { /* AOT: as on ARM64, the low mapping is the guest stack; the host thread keeps its own */
+        if (!stack_memory) { fprintf(stderr,"STOP: cannot map a guest stack\n"); exit(21); }
+        t->guest_stack_top=(unsigned char *)stack_memory+stack_bytes;
+    } else if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
     else pthread_attr_setstacksize(&host,stack_bytes);
 #else
     /* ARM64: the low mapping is the guest stack (guest_set_stack); the host thread keeps its own. */

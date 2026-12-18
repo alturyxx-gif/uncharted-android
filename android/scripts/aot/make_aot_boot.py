@@ -14,7 +14,10 @@ the extra segment. Also <out>.json with the hashes and the layout. See docs/AOT_
 import argparse
 import hashlib
 import json
+import re
 import struct
+import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -49,16 +52,52 @@ def parse_boot(data):
 
 
 def parse_inputs(path):
-    info = dict(segments=[], varying=[])
+    info = dict(segments=[], varying=[], entries=[])
     for line in path.read_text().splitlines():
         key, *rest = line.split()
         if key == 'segment':
             info['segments'].append(tuple(int(x, 0) for x in rest))
         elif key == 'varying':
             info['varying'].append(tuple(int(x, 0) for x in rest))
+        elif key == 'entry':
+            info['entries'].append(int(rest[0], 0))
         elif key in ('image_base', 'image_size', 'entry', 'arena_base', 'arena_used', 'thunk_placed_by_search'):
             info[key] = int(rest[0], 0)
     return info
+
+
+def patch_entries(image, patched, segments):
+    """Entry points in the port's patches inside the image (code caves, redirected sites): the start of every patched
+    range of 5 bytes or more (a jmp rel32 or longer) and every direct branch target in it, from objdump. The 1-4 byte
+    ranges are value edits (the resolution patch)."""
+    code = [(a, a + n) for a, n, f in segments if f & 1]
+    def in_code(x):
+        return any(lo <= x < hi for lo, hi in code)
+    # one block per cave: ranges less than 16 bytes apart are one stretch of code (the diff splits it where a new byte
+    # happens to equal the old one, and a disassembly from such a split would start inside an instruction)
+    merged = []
+    for off, n in sorted(patched):
+        if merged and off - (merged[-1][0] + merged[-1][1]) < 16:
+            merged[-1][1] = off + n - merged[-1][0]
+        else:
+            merged.append([off, n])
+    out = set()
+    with tempfile.TemporaryDirectory() as tmp:
+        for off, n in merged:
+            if n < 5 or not in_code(off):
+                continue
+            out.add(off)
+            blob = Path(tmp) / 'r.bin'
+            blob.write_bytes(bytes(image[off:off + n + 15]))
+            text = subprocess.run(['objdump', '-D', '-b', 'binary', '-m', 'i386:x86-64', f'--adjust-vma={off:#x}', str(blob)],
+                                  capture_output=True, text=True, check=True).stdout
+            for line in text.splitlines():
+                m = re.search(r'\t(j[a-z]+|call|loop[a-z]*)\s+(?:0x)?([0-9a-f]+)\s*(?:<|$)', line)
+                if m:
+                    t = int(m.group(2), 16)
+                    if in_code(t):
+                        out.add(t)
+    return out
 
 
 def main():
@@ -137,8 +176,26 @@ def main():
                 relocations_restored=restored, patched_ranges=[[hex(o), n] for o, n in patched],
                 code_sha256=code.hexdigest(), out_sha256=hashlib.sha256(out).hexdigest())
     Path(str(a.out) + '.json').write_text(json.dumps(meta, indent=1) + '\n')
+    # entry points the compiler cannot find itself (the port's thunks and their branch targets, the patches' code caves
+    # in the image and theirs): --extra-entries
+    entries = sorted(set(d['entries']) | patch_entries(image, patched, segments))
+    Path(str(a.out) + '.entries').write_text(''.join(f'{e:#x}\n' for e in entries))
+    # code that does not keep the SysV callee-saved registers (a patch cave sets registers the instructions it replaced
+    # set): the compiler reloads every register after a direct call into it (--abi-unsafe)
+    unsafe = []
+    for off, n in sorted(patched):
+        if unsafe and off - unsafe[-1][1] < 16:
+            unsafe[-1][1] = off + n
+        else:
+            unsafe.append([off, off + n])
+    unsafe = [r for r in unsafe if r[1] - r[0] >= 5]
+    if d['arena_used']:
+        unsafe.append([arena_off, arena_off + d['arena_used']])
+    Path(str(a.out) + '.unsafe').write_text(''.join(f'{lo:x} {hi:x}\n' for lo, hi in unsafe))
     print(f"{a.out}: image {size:#x} bytes, {restored} relocations restored, {len(patched)} patched ranges "
-          f"({sum(n for _, n in patched)} bytes), thunk arena {d['arena_used']:#x} bytes at +{arena_off:#x}")
+          f"({sum(n for _, n in patched)} bytes), thunk arena {d['arena_used']:#x} bytes at +{arena_off:#x}, "
+          f"{len(entries)} extra entries")
+
 
 
 if __name__ == '__main__':

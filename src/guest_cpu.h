@@ -17,6 +17,11 @@ typedef int32_t (*MutexCall)(void *);
 MutexCall runtime_mutex_fast_call(const void *fn);
 /* Before any other call (FEX: context, veneer pages). 0 on success. */
 int guest_cpu_init(void);
+/* 1 when guest code does not run on the host CPU directly: always on ARM64 (FEX, AOT), and on x86-64 with BB_CPU=aot
+ * (ahead-of-time compiled code, docs/AOT_RUNTIME_PLAN.md). TLS, guest stacks and fibers then go through the guest state
+ * (guest_set_gs_base, guest_set_stack, guest_context_get/set) instead of the host's own registers and stack. Valid before
+ * guest_cpu_init. */
+int guest_cpu_emulated(void);
 /* Guest-callable address of a host function (the function itself on x86-64). */
 uintptr_t guest_host_function(const void *fn, const char *name, GuestAbi abi);
 /* Calls guest code `entry` with up to 8 integer arguments (SysV) on the current thread and

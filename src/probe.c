@@ -27,6 +27,9 @@
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__x86_64__) && !defined(_WIN32)
+#include <Zydis/Zydis.h> /* the AOT dump (PC only) */
+#endif
 #include <malloc.h>
 #include <unistd.h>
 #include <signal.h>
@@ -1784,6 +1787,9 @@ static int thunk_placed_by_search;
  * 4 GiB (mesa-0017) and had taken that range in some runs. */
 static unsigned char *thunk_arena;
 static size_t thunk_arena_size, thunk_arena_used;
+/* AOT: the arena's allocations (thunks; data: the immediate pool), for the compiler's entry points (aot_dump_inputs). */
+static struct { size_t offset, size; int data; } thunk_allocs[256];
+static size_t thunk_alloc_count;
 static void reserve_thunk_arena(size_t image_size) {
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -1797,8 +1803,8 @@ static void reserve_thunk_arena(size_t image_size) {
     thunk_arena=got; thunk_arena_size=ARENA;
 }
 #endif
-#ifndef _WIN32
-/* AOT inputs (BB_AOT_DUMP): image.bin (the mapped image), arena.bin (the used part of the thunk arena) and inputs.txt
+#if defined(__x86_64__) && !defined(_WIN32)
+/* AOT inputs (BB_AOT_DUMP, made on the PC): image.bin (the mapped image), arena.bin (the used part of the thunk arena) and inputs.txt
  * (addresses, code segments, varying slots with their values). See docs/AOT_RUNTIME_PLAN.md. */
 static void aot_dump_inputs(const char *dir, const char *image_path, uint64_t size, const Segment *segs, uint64_t nsegs,
                             uint64_t entry) {
@@ -1829,6 +1835,45 @@ static void aot_dump_inputs(const char *dir, const char *image_path, uint64_t si
         memcpy(&v, image + varying_slots[i], 8);
         fprintf(f, "varying %#" PRIx64 " %#" PRIx64 "\n", varying_slots[i], v);
     }
+    /* The thunks' entry points and every branch target in them (back into the game's functions, between thunks): extra
+     * entries for the compiler, which only follows the game's own code. Linear decode of each thunk up to its first
+     * zero bytes (the rest of its page). */
+    {
+        const uint64_t arena_off = (uint64_t)((uintptr_t)thunk_arena - (uintptr_t)image);
+        const uint64_t lo = 0, hi = arena_off + thunk_arena_used;
+        size_t entries = 0;
+        ZydisDecoder dec;
+        ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+        for (size_t a = 0; a < thunk_alloc_count; ++a) {
+            if (thunk_allocs[a].data) { fprintf(f, "pool %#" PRIx64 " %#zx\n", arena_off + thunk_allocs[a].offset, thunk_allocs[a].size); continue; }
+            const unsigned char *code = thunk_arena + thunk_allocs[a].offset;
+            const uint64_t at0 = (uint64_t)(uintptr_t)code;
+            fprintf(f, "thunk %#" PRIx64 " %#zx\nentry %#" PRIx64 "\n", arena_off + thunk_allocs[a].offset, thunk_allocs[a].size,
+                    arena_off + thunk_allocs[a].offset);
+            ++entries;
+            for (size_t k = 0; k + 2 <= thunk_allocs[a].size;) {
+                if (!code[k] && !code[k + 1]) break;
+                ZydisDecodedInstruction in;
+                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+                if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + k, thunk_allocs[a].size - k, &in, ops))) break;
+                const ZydisInstructionCategory cat = in.meta.category;
+                if ((cat == ZYDIS_CATEGORY_COND_BR || cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_CALL) && in.operand_count_visible) {
+                    ZyanU64 target = 0;
+                    const ZydisDecodedOperand *op = &ops[0];
+                    int have = 0;
+                    if (op->type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&in, op, at0 + k, &target))) have = 1;
+                    else if (op->type == ZYDIS_OPERAND_TYPE_MEMORY && op->mem.base == ZYDIS_REGISTER_RIP) {
+                        ZyanU64 slot = 0;
+                        if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&in, op, at0 + k, &slot))) { memcpy(&target, (const void *)(uintptr_t)slot, 8); have = 1; }
+                    }
+                    const uint64_t off = (uint64_t)target - (uint64_t)(uintptr_t)image;
+                    if (have && off >= lo && off < hi) { fprintf(f, "entry %#" PRIx64 "\n", off); ++entries; }
+                }
+                k += in.length;
+            }
+        }
+        printf("AOT dump: %zu thunks, %zu entry points for the compiler\n", thunk_alloc_count, entries);
+    }
     fclose(f);
     printf("AOT dump: %s (image %#" PRIx64 " bytes at %p, thunk arena %#zx bytes at %p, %zu varying slots%s)\n", dir, size,
            (void *)image, thunk_arena_used, (void *)thunk_arena, varying_count,
@@ -1841,6 +1886,12 @@ static unsigned char *near_image_memory(size_t size) {
     if (thunk_arena && thunk_arena_used+round_page(size)<=thunk_arena_size) {
         memory=thunk_arena+thunk_arena_used;
         thunk_arena_used+=round_page(size);
+        if (thunk_alloc_count<sizeof(thunk_allocs)/sizeof(thunk_allocs[0])) { /* AOT: each thunk's start (aot_dump_inputs) */
+            thunk_allocs[thunk_alloc_count].offset=(size_t)(memory-thunk_arena);
+            thunk_allocs[thunk_alloc_count].size=round_page(size);
+            thunk_allocs[thunk_alloc_count].data=0;
+            ++thunk_alloc_count;
+        }
         return memory;
     }
     thunk_placed_by_search=1;
@@ -1886,6 +1937,10 @@ static uint64_t *imm_pool_slot(uint64_t value) {
     if (!imm_pool || imm_pool_used == imm_pool_cap) {
         unsigned char *p = near_image_memory(4096);
         if (!p) return NULL;
+#ifndef _WIN32
+        if (thunk_arena && p >= thunk_arena && p < thunk_arena + thunk_arena_size && thunk_alloc_count)
+            thunk_allocs[thunk_alloc_count - 1].data = 1;
+#endif
         imm_pool = (uint64_t *)p;
         imm_pool_used = 0;
         imm_pool_cap = 4096 / 8;
@@ -2511,7 +2566,10 @@ static void patch_u1_sticky(uint64_t image_size) {
         t[k++]=(unsigned char)(0x84|((n&7)<<3)); t[k++]=0x24; memcpy(t+k,&disp,4); k+=4;
     }
 #if defined(__x86_64__)
-    const uintptr_t host=(uintptr_t)u1_sticky_step;      /* the host is x86-64: called with dt in xmm0 */
+    /* the host is x86-64: called with dt in xmm0 (natively the guest calls it directly; under BB_CPU=aot it has to be
+     * registered like every host function the guest calls) */
+    const uintptr_t host=guest_cpu_emulated() ? guest_host_function((const void *)u1_sticky_step,"u1_sticky_step",GUEST_ABI_SYSV)
+                                              : (uintptr_t)u1_sticky_step;
 #else
     /* g2-arm64: through the bridge, dt's bits in edi (the xmm saves above leave xmm0 as it was). */
     const uintptr_t host=guest_host_function((const void *)u1_sticky_step_bits,"u1_sticky_step",GUEST_ABI_SYSV);
@@ -2634,6 +2692,16 @@ static ABI int job_lock_wait(uint64_t counter, uint64_t a, uint32_t b) {
 }
 /* jmp [rip+0]; dq target */
 static size_t jump_abs(unsigned char *t, uint64_t target) {
+    /* jmp rel32 when in reach (always from the thunk arena): a direct jump, so the AOT compiler sees the target and the
+     * code does not depend on where the image is mapped; padded to the 14 bytes of the absolute form it replaces. */
+    const int64_t rel = (int64_t)target - (int64_t)(uintptr_t)(t + 5);
+    if (rel == (int64_t)(int32_t)rel) {
+        const int32_t r = (int32_t)rel;
+        t[0]=0xe9; memcpy(t+1,&r,4);
+        static const unsigned char nop9[] = {0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00};
+        memcpy(t+5,nop9,9);
+        return 14;
+    }
     t[0]=0xff; t[1]=0x25; memset(t+2,0,4); memcpy(t+6,&target,8);
     return 14;
 }
@@ -3462,7 +3530,7 @@ int main(int argc, char **argv) {
             if (segments[s].flags&1) { code[n][0]=segments[s].address; code[n][1]=segments[s].size; ++n; }
         /* AOT: the dump for the compiler (BB_AOT_DUMP) and the AOT backend run the game's own instructions, not these
          * host workarounds for native execution (the phone never has them either). */
-        if (!getenv("BB_AOT_DUMP")) cpu_patch_image(image, size, (const uint64_t (*)[2])code, n);
+        if (!getenv("BB_AOT_DUMP") && !guest_cpu_emulated()) cpu_patch_image(image, size, (const uint64_t (*)[2])code, n);
     }
 #endif
     protect(traps, round_page((import_count + 1) * 32), 5);
@@ -3480,7 +3548,7 @@ int main(int argc, char **argv) {
      * patches, the thunk arena, the run-time-varying slots) as the input for the ahead-of-time compiler
      * (docs/AOT_RUNTIME_PLAN.md, 1.4/1.9). */
     if (getenv("BB_AOT_DUMP")) {
-#ifndef _WIN32
+#if defined(__x86_64__) && !defined(_WIN32)
         aot_dump_inputs(getenv("BB_AOT_DUMP"), argv[1], round_page(size), segments, ns, entry);
 #endif
     }

@@ -1535,6 +1535,8 @@ void guest_cpu_hle_trace_save(void) {
   std::fflush(stdout);
 }
 
+int guest_cpu_emulated(void) { return 1; }
+
 int guest_cpu_init(void) {
   if (g_context) return 0;
   if (sysconf(_SC_PAGESIZE) != 4096) {
