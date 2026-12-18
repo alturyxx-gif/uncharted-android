@@ -3460,7 +3460,9 @@ int main(int argc, char **argv) {
         size_t n=0;
         for (uint64_t s=0;s<ns;++s)
             if (segments[s].flags&1) { code[n][0]=segments[s].address; code[n][1]=segments[s].size; ++n; }
-        cpu_patch_image(image, size, (const uint64_t (*)[2])code, n);
+        /* AOT: the dump for the compiler (BB_AOT_DUMP) and the AOT backend run the game's own instructions, not these
+         * host workarounds for native execution (the phone never has them either). */
+        if (!getenv("BB_AOT_DUMP")) cpu_patch_image(image, size, (const uint64_t (*)[2])code, n);
     }
 #endif
     protect(traps, round_page((import_count + 1) * 32), 5);
