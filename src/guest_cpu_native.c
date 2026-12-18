@@ -140,10 +140,16 @@ void guest_set_stack(void *stack_top) {
 int guest_cpu_signal(int sig, void *info, void *context) { (void)sig; (void)info; (void)context; return 0; }
 void guest_cpu_code_cache(const char *image_path, const void *image, uint64_t size, const uint64_t (*code)[2], size_t count,
                           const uint64_t *varying, size_t nvarying, int stable) {
-    (void)image_path; (void)code; (void)count; (void)varying; (void)nvarying; (void)stable;
+    (void)image_path; (void)code; (void)count; (void)varying; (void)nvarying;
 #ifndef _WIN32
     /* BB_CPU=aot: the image is final here and no guest code has run yet: load the library (BB_AOT_LIB). */
     if (aot_requested()) {
+        if (!stable) { /* the thunks are not at their fixed place: the library's copies of them would be wrong */
+            fprintf(stderr, "STOP: BB_CPU=aot: the port's thunks were placed by search this run (their region was taken): "
+                            "the AOT library cannot run; start again\n");
+            fflush(NULL);
+            _exit(31);
+        }
         static const AotHooks hooks = {aot_is_host, aot_call_host, NULL, aot_cpuid, aot_rdtsc, aot_host_name};
         const char *lib = getenv("BB_AOT_LIB");
         if (!lib || aot_load(lib, (uintptr_t)image, size, &hooks)) {

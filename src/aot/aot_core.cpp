@@ -23,6 +23,7 @@
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <thread>
 #include <vector>
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -60,6 +61,9 @@ struct Thread {
     uint64_t host_calls = 0, dispatches = 0, resumes = 0;
 };
 thread_local Thread* t_self;
+// BB_AOT_HOST_DUMP=<dir>: every 10 s each thread's recent host calls (its BB_AOT_HOST_TRACE ring) to <dir>/<tid>.txt
+std::mutex g_threads_lock;
+std::vector<std::pair<Thread*, std::string>> g_threads;
 
 struct Engine {
     bool on = false;
@@ -94,6 +98,12 @@ Thread* Current() {
     auto* t = new Thread();
     ResetGuestState(t->s);
     t_self = t;
+    {
+        char name[17] = {0};
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        std::lock_guard<std::mutex> guard(g_threads_lock);
+        g_threads.push_back({t, std::string(name) + "-" + std::to_string((long)syscall(SYS_gettid))});
+    }
     return t;
 }
 
@@ -296,6 +306,7 @@ bool CheckImage() {
 template <typename T> T Sym(const char* name) { return reinterpret_cast<T>(dlsym(E.so, name)); }
 }  // namespace
 
+void DumpThreads();
 // ====================================================================================================== C interface ====
 extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_size, const AotHooks* hooks) {
     E.so = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -332,6 +343,8 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
     E.hooks = *hooks;
     if (!CheckImage()) return -1;
     E.on = true;
+    if (std::getenv("BB_AOT_HOST_DUMP"))
+        std::thread([] { for (;;) { std::this_thread::sleep_for(std::chrono::seconds(10)); DumpThreads(); } }).detach();
     std::printf("AOT: %s: %" PRIu64 " units, flags %#" PRIx64 " (resume entries %s, register calls %s, dispatch cache %s); fallback CPU %s\n",
                 path, E.count, *flags, E.resume_entries ? "yes" : "no", E.bodies ? "yes" : "no", E.cache ? "yes" : "no",
                 hooks->fallback ? "yes" : "none (strict: a miss stops the game)");
@@ -476,6 +489,25 @@ BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
     Miss(s, target, true, "patched");
 }
 
+void DumpThreads() {
+    const char* dir = std::getenv("BB_AOT_HOST_DUMP");
+    if (!dir) return;
+    std::lock_guard<std::mutex> guard(g_threads_lock);
+    for (auto& [t, name] : g_threads) {
+        std::string path = std::string(dir) + "/" + name + ".txt";
+        FILE* f = std::fopen(path.c_str(), "w");
+        if (!f) continue;
+        const unsigned n = t->ring_n;
+        std::fprintf(f, "%s: %" PRIu64 " host calls, rip +%#" PRIx64 ", in host call %d\n", name.c_str(), t->host_calls, t->s.rip - E.base, t->in_host);
+        for (unsigned i = n > 512 ? n - 512 : 0; i < n; ++i) {
+            const auto& r = t->ring[i % 512];
+            const char* nm = E.hooks.host_name ? E.hooks.host_name(r.target) : nullptr;
+            std::fprintf(f, "%-34s from +%#" PRIx64 " (%#" PRIx64 ", %#" PRIx64 ", %#" PRIx64 ", %#" PRIx64 ", %#" PRIx64 ", %#" PRIx64 ") -> %#" PRIx64 "\n",
+                         nm ? nm : "?", r.ret - E.base, r.a[0], r.a[1], r.a[2], r.a[3], r.a[4], r.a[5], r.result);
+        }
+        std::fclose(f);
+    }
+}
 void PrintHostTrace() {
     Thread* t = t_self;
     if (!t || !t->ring_n) return;
