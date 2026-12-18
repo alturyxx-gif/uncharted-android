@@ -10,6 +10,9 @@
 // Host -> guest: ExecuteThread up to a hlt (outermost call on a host thread) or HandleCallback
 // (a nested call from inside a host function).
 #include "guest_cpu.h"
+#include "aot/arm64_host_call.h"
+#include "aot/aot_state.h"
+#include <asm/hwcap.h>
 #include "gpu/shim/bb_profile.h"
 extern "C" {
 void runtime_report(void);
@@ -174,49 +177,35 @@ uintptr_t AllocateVeneer(uint32_t id) {
   return reinterpret_cast<uintptr_t>(code);
 }
 
-// ---- AAPCS64 call with SysV-derived arguments ----------------------------------------------
-// bb_call_host(fn, x[8], d[8], out[4], stack[8]): x0..x7 = x[], d0..d7 = d[], out = {x0, x1,
-// d0, d1}; stack[] = the integer arguments past the eighth (AAPCS64 passes them on the stack;
-// AJM batch functions take ten).
-extern "C" void bb_call_host(const void* fn, const uint64_t* x, const uint64_t* d, uint64_t* out,
-                             const uint64_t* stack);
-asm(R"(
-  .text
-  .globl bb_call_host
-  .type bb_call_host, %function
-bb_call_host:
-  stp x29, x30, [sp, #-32]!
-  mov x29, sp
-  str x19, [sp, #16]
-  sub sp, sp, #64
-  ldp x9, x10, [x4]
-  stp x9, x10, [sp]
-  ldp x9, x10, [x4, #16]
-  stp x9, x10, [sp, #16]
-  ldp x9, x10, [x4, #32]
-  stp x9, x10, [sp, #32]
-  ldp x9, x10, [x4, #48]
-  stp x9, x10, [sp, #48]
-  mov x16, x0
-  mov x19, x3
-  ldp d0, d1, [x2]
-  ldp d2, d3, [x2, #16]
-  ldp d4, d5, [x2, #32]
-  ldp d6, d7, [x2, #48]
-  mov x17, x1
-  ldp x0, x1, [x17]
-  ldp x2, x3, [x17, #16]
-  ldp x4, x5, [x17, #32]
-  ldp x6, x7, [x17, #48]
-  blr x16
-  stp x0, x1, [x19]
-  stp d0, d1, [x19, #16]
-  add sp, sp, #64
-  ldr x19, [sp, #16]
-  ldp x29, x30, [sp], #32
-  ret
-  .size bb_call_host, .-bb_call_host
-)");
+bool AotRequested() {
+  static const bool requested = [] { const char* cpu = std::getenv("BB_CPU"); return cpu && !std::strcmp(cpu, "aot"); }();
+  return requested;
+}
+
+const HostFunction* AotHostEntry(uint64_t target) {
+  const uintptr_t begin = g_veneer_begin.load(std::memory_order_acquire);
+  if (!begin || target < begin + 2 * kVeneerSize || target >= g_veneer_end.load(std::memory_order_acquire)) return nullptr;
+  const uintptr_t offset = target - begin - 2 * kVeneerSize;
+  if (offset % kVeneerSize) return nullptr;
+  const uintptr_t id = offset / kVeneerSize;
+  if (id >= g_published.load(std::memory_order_acquire)) return nullptr;
+  const auto& f = HostEntry(static_cast<uint32_t>(id));
+  return f.veneer == target ? &f : nullptr;
+}
+
+int AotIsHost(uint64_t target) { return AotHostEntry(target) != nullptr; }
+const char* AotHostName(uint64_t target) {
+  const auto* f = AotHostEntry(target);
+  return f ? f->name : nullptr;
+}
+AotHostResult AotCallHost(uint64_t target, const uint64_t* gpr, const uint64_t (*xmm)[2], const uint64_t* stack) {
+  const auto* f = AotHostEntry(target);
+  if (!f) Fatal("AOT host call to an unregistered veneer");
+  BBP_ADD(hle_calls, 1);
+  // The fast mutex handlers return an integer. The generic bridge matches the FEX path.
+  if (f->mutex_call) return {static_cast<uint32_t>(f->mutex_call(reinterpret_cast<void*>(gpr[GUEST_RDI]))), 0, 0, 0};
+  return aot_arm64_call_host(f->fn, f->abi, gpr, xmm, stack);
+}
 
 // ---- guest threads ---------------------------------------------------------------------------
 class GuestSegments {
@@ -296,6 +285,17 @@ FEXCore::Context::Context* g_context = nullptr;
 FEXCore::HostFeatures g_features {};
 uintptr_t g_exit_hlt = 0;        // hlt: the outermost guest_call returns here
 uintptr_t g_callback_return = 0; // FEX CALLBACKRET: nested calls return here
+
+uint64_t AotCpuid(uint64_t leaf, uint64_t subleaf, uint64_t* hi) {
+  const auto r = g_context->RunCPUIDFunction(static_cast<uint32_t>(leaf), static_cast<uint32_t>(subleaf));
+  *hi = uint64_t(r.ecx) | uint64_t(r.edx) << 32;
+  return uint64_t(r.eax) | uint64_t(r.ebx) << 32;
+}
+uint64_t AotRdtsc() {
+  uint64_t counter;
+  asm volatile("mrs %0, cntvct_el0" : "=r"(counter));
+  return counter;
+}
 
 // ---- g2-arm64: FEX's code cache for the game image (on by default, BB_FEX_CODE_CACHE=0: off) -----
 // FEX compiles a guest block the first time it runs. On the G2 (BB_JIT_STATS, findings 2026-11-12)
@@ -1526,6 +1526,7 @@ void HleTraceStart() {
 extern "C" {
 
 void guest_cpu_hle_trace_save(void) {
+  if (AotRequested()) return;
   if (!g_hle_ring.load() || !g_hle_on.exchange(false)) return;
   std::this_thread::sleep_for(std::chrono::milliseconds(200)); // calls in flight
   const size_t calls = g_hle_n.load();
@@ -1568,7 +1569,9 @@ int guest_cpu_init(void) {
   // stats. FEXCore reads these when the context is made: a 128 MiB code buffer from the start
   // (growing it would drop the cached blocks), cache pages finalized on their first use.
   g_jit_stats = EnvOn("BB_JIT_STATS");
-  if (EnvOff("BB_FEX_CODE_CACHE")) {
+  if (AotRequested()) {
+    std::printf("FEX code cache: disabled in strict AOT mode\n");
+  } else if (EnvOff("BB_FEX_CODE_CACHE")) {
     std::printf("FEX code cache: off (BB_FEX_CODE_CACHE=0)\n");
   } else if (sysconf(_SC_PAGESIZE) != 4096) {
     std::printf("FEX code cache: off (this kernel's pages are %ld bytes, FEX's code pages 4096)\n", sysconf(_SC_PAGESIZE));
@@ -1609,14 +1612,27 @@ int guest_cpu_init(void) {
   g_context->SetSyscallHandler(g_syscalls);
   g_context->EnableExitOnHLT();
   if (!g_context->InitCore()) return -1;
-  std::printf("Guest CPU: FEXCore (AVX %s)\n", g_features.SupportsAVX ? "yes" : "no");
-  ProfStart();
-  HleTraceStart();
+  std::printf("Guest CPU: %s (AVX %s)\n", AotRequested() ? "AOT (FEX CPUID model)" : "FEXCore", g_features.SupportsAVX ? "yes" : "no");
+  if (!AotRequested()) { ProfStart(); HleTraceStart(); }
   return 0;
 }
 
 void guest_cpu_code_cache(const char* image_path, const void* image, uint64_t size, const uint64_t (*code)[2], size_t count,
                           const uint64_t* varying, size_t nvarying, int stable) {
+  if (AotRequested()) {
+    if (!stable || nvarying) Fatal("AOT requires a stable patched image and thunk layout");
+    const char* lib = std::getenv("BB_AOT_LIB");
+    if (!lib || !*lib) Fatal("BB_CPU=aot requires BB_AOT_LIB");
+    // The initial phone libraries use oryon-1, including LSE2 and RCpc2 ordered memory operations.
+    constexpr unsigned long required = HWCAP_ATOMICS | HWCAP_USCAT | HWCAP_LRCPC | HWCAP_ILRCPC | HWCAP_FLAGM |
+                                       HWCAP_FPHP | HWCAP_ASIMDHP | HWCAP_ASIMDDP;
+    constexpr unsigned long required2 = HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_I8MM | HWCAP2_BF16;
+    if ((getauxval(AT_HWCAP) & required) != required || (getauxval(AT_HWCAP2) & required2) != required2)
+      Fatal("initial AOT libraries require Snapdragon 8 Elite/Oryon CPU features");
+    const AotHooks hooks {AotIsHost, AotCallHost, nullptr, AotCpuid, AotRdtsc, AotHostName};
+    if (aot_load(lib, reinterpret_cast<uintptr_t>(image), size, &hooks)) Fatal("AOT library rejected");
+    return;
+  }
   if (!g_context || (!g_image.on && !g_jit_stats)) return;
   g_image.base = reinterpret_cast<uintptr_t>(image);
   g_image.end = g_image.base + size;
@@ -1705,6 +1721,7 @@ void guest_cpu_code_cache(const char* image_path, const void* image, uint64_t si
 // mapped, or on the thread that compiles one: recorded for the next run (CacheGuard). Atomics,
 // pwrite and dladdr only.
 void guest_cpu_code_cache_crashed(int sig, void* context) {
+  if (AotRequested()) return;
   const bool compiling = t_cache_generator;
   if (g_image.guard_fd < 0 || (!compiling && !g_image.armed.load(std::memory_order_relaxed))) return;
   if (g_image.crash_noted.exchange(true, std::memory_order_relaxed)) return;
@@ -1800,6 +1817,7 @@ static uint64_t CallOutermost(uintptr_t entry, const uint64_t* args, unsigned co
 }
 
 uint64_t guest_call(uintptr_t entry, const uint64_t* args, unsigned count) {
+  if (AotRequested()) { if (!aot_active()) Fatal("AOT call before library load"); return aot_call(entry, args, count, nullptr); }
   EnsureThread();
   HostThread& t = t_host;
   auto& state = t.fex->CurrentFrame->State;
@@ -1826,12 +1844,14 @@ uint64_t guest_call(uintptr_t entry, const uint64_t* args, unsigned count) {
 }
 
 uint64_t guest_call_on_stack(uintptr_t entry, const uint64_t* args, unsigned count, void* stack_top) {
+  if (AotRequested()) { if (!aot_active()) Fatal("AOT call before library load"); return aot_call(entry, args, count, stack_top); }
   t_host.stack_top = static_cast<uint8_t*>(stack_top);
   EnsureThread();
   return CallOutermost(entry, args, count, reinterpret_cast<uint64_t>(stack_top));
 }
 
 void guest_set_gs_base(uint64_t base) {
+  if (AotRequested()) { aot_set_gs_base(base); return; }
   t_host.gs_base = base;
   if (t_host.fex) {
     auto& state = t_host.fex->CurrentFrame->State;
@@ -1839,9 +1859,13 @@ void guest_set_gs_base(uint64_t base) {
   }
 }
 
-void guest_set_stack(void* stack_top) { t_host.stack_top = static_cast<uint8_t*>(stack_top); }
+void guest_set_stack(void* stack_top) {
+  if (AotRequested()) aot_set_stack(stack_top);
+  else t_host.stack_top = static_cast<uint8_t*>(stack_top);
+}
 
 int guest_cpu_signal(int sig, void* info_, void* context_) {
+  if (AotRequested()) return 0; // Renderer page tracking retains its existing signal path.
   // Unaligned atomics in translated code (FEX emits LSE atomics; a misaligned guest atomic
   // raises SIGBUS with BUS_ADRALN, which FEX fixes up), as Bachata's HandleGuestSignal does.
   auto* info = static_cast<siginfo_t*>(info_);
@@ -1914,6 +1938,7 @@ int guest_cpu_signal(int sig, void* info_, void* context_) {
 }
 
 int guest_context_get(GuestContext* out) {
+  if (AotRequested()) return aot_context_get(out);
   HostThread& t = t_host;
   if (!t.hle_frame) return 0;
   const auto& st = t.hle_frame->State;
@@ -1925,6 +1950,7 @@ int guest_context_get(GuestContext* out) {
 }
 
 int guest_context_set(const GuestContext* in) {
+  if (AotRequested()) return aot_context_set(in);
   HostThread& t = t_host;
   if (!t.hle_frame) return 0;
   auto& st = t.hle_frame->State;
@@ -1947,6 +1973,7 @@ int guest_context_set(const GuestContext* in) {
 }
 
 int guest_cpu_describe_thread(char* out, size_t size) {
+  if (AotRequested()) return aot_describe_thread(out, size);
   HostThread& t = t_host;
   if (!t.fex) return 0;
   const auto& st = t.fex->CurrentFrame->State;
@@ -1963,6 +1990,7 @@ int guest_cpu_describe_thread(char* out, size_t size) {
 }
 
 int guest_cpu_describe_registers(char* out, size_t size) {
+  if (AotRequested()) return aot_describe_registers(out, size);
   HostThread& t = t_host;
   if (!t.fex || size < 512) return 0;
   const auto& st = t.hle_frame ? t.hle_frame->State : t.fex->CurrentFrame->State;
@@ -1991,6 +2019,7 @@ int guest_cpu_describe_registers(char* out, size_t size) {
 }
 
 uint64_t guest_cpu_guest_rsp(void) {
+  if (AotRequested()) return aot_guest_rsp();
   HostThread& t = t_host;
   if (!t.fex) return 0;
   const auto& st = t.hle_frame ? t.hle_frame->State : t.fex->CurrentFrame->State;
@@ -1998,6 +2027,7 @@ uint64_t guest_cpu_guest_rsp(void) {
 }
 
 int guest_cpu_describe_stack(char* out, size_t size) {
+  if (AotRequested()) return aot_describe_stack(out, size);
   HostThread& t = t_host;
   if (!t.fex || size < 64) return 0;
   const auto& st = t.fex->CurrentFrame->State;
@@ -2018,6 +2048,7 @@ int guest_cpu_describe_stack(char* out, size_t size) {
 }
 
 int guest_cpu_describe_fault(char* out, size_t size, const void* context) {
+  if (AotRequested()) return context ? aot_describe_fault(out, size, static_cast<const ucontext_t*>(context)->uc_mcontext.pc) : 0;
   HostThread& t = t_host;
   if (!t.fex || !context || size < 2048) return 0;
   const auto* uc = static_cast<const ucontext_t*>(context);

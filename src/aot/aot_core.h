@@ -40,6 +40,9 @@ int aot_context_get(GuestContext *out);
 int aot_context_set(const GuestContext *in);
 uint64_t aot_guest_rsp(void);
 int aot_describe_thread(char *out, size_t size);
+int aot_describe_registers(char *out, size_t size);
+int aot_describe_stack(char *out, size_t size);
+int aot_describe_fault(char *out, size_t size, uintptr_t host_pc);
 
 /* The current thread's state (FEX shares it on ARM64). */
 void *aot_thread_state(void);

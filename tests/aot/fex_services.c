@@ -15,3 +15,5 @@ int runtime_fiber_describe(char *out, size_t size, uint64_t rsp)
     return 0;
 }
 MutexCall runtime_mutex_fast_call(const void *fn) { (void)fn; return NULL; }
+
+uint64_t runtime_fiber_stack_top(uint64_t rsp) { (void)rsp; return 0; }

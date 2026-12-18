@@ -27,6 +27,8 @@ done
 
 "$cc" -O2 -DAOT_FEX -I. -I"$root/src" -c "$data/run_kernels.c" -o fex-run.o
 "$cc" -O2 -I"$root/src" -I"$root/gpu/shim" -c "$data/fex_services.c" -o fex-services.o
+"$cxx" -std=c++20 -O2 -I"$root/src" -c "$root/src/aot/aot_core.cpp" -o aot-core.o
+"$cxx" -std=c++20 -O2 -I"$root/src" -c "$root/src/aot/arm64_host_call.cpp" -o arm64-host-call.o
 libs=(
     FEXCore/Source/libFEXCore.a Source/Common/libCommon.a
     Source/Tools/CommonTools/libCommonTools.a FEXCore/Source/libJemallocLibs.a
@@ -36,6 +38,6 @@ libs=(
     External/SoftFloat-3e/libsoftfloat_3e.a External/rpmalloc/librpmalloc.a
 )
 for i in "${!libs[@]}"; do libs[i]=$FEX_BUILD/${libs[i]}; done
-"$cxx" fex-run.o fex-services.o "$CPU_OBJECT" -Wl,--start-group "${libs[@]}" \
+"$cxx" fex-run.o fex-services.o aot-core.o arm64-host-call.o "$CPU_OBJECT" -Wl,--start-group "${libs[@]}" \
     -Wl,--end-group -ldl -llog -o android-fex
 cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" .

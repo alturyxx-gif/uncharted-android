@@ -366,8 +366,11 @@ if (ANDROID)
     set_target_properties(atrac9 PROPERTIES C_STANDARD 99)
     # bb-probe: a command-line loader for adb shell (--cpu-only); main: the same as libmain.so,
     # whose SDL_main the APK's SDLActivity calls (uncharted-g2 scripts/g2/game_app).
-    add_executable(bb-probe ../src/probe.c ${BB_RUNTIME} ../src/guest_cpu_fex.cpp ../src/vulkan_smoke.c)
-    add_library(main SHARED ../src/probe.c ${BB_RUNTIME} ../src/guest_cpu_fex.cpp ../src/vulkan_smoke.c)
+    set(BB_CPU_SOURCES ../src/guest_cpu_fex.cpp ../src/aot/aot_core.cpp ../src/aot/arm64_host_call.cpp)
+    add_executable(bb-probe ../src/probe.c ${BB_RUNTIME} ${BB_CPU_SOURCES} ../src/vulkan_smoke.c)
+    add_library(main SHARED ../src/probe.c ${BB_RUNTIME} ${BB_CPU_SOURCES} ../src/vulkan_smoke.c)
+    # dlopen of a locally imported unit library must resolve its bbr_* runtime symbols.
+    target_link_options(main PRIVATE -Wl,-z,global)
     target_compile_definitions(main PRIVATE BB_SDL_MAIN)
     target_link_options(bb-probe PRIVATE -Wl,--export-dynamic) # runtime_*/guest_call for libbbgpu.so
     foreach(loader bb-probe main)

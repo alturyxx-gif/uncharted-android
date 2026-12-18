@@ -4,6 +4,8 @@ extern "C" {
 #include "../src/runtime.h"
 }
 #include <cassert>
+#include <sys/mman.h>
+#include <type_traits>
 
 static GuestContext context;
 static size_t switches;
@@ -94,5 +96,44 @@ int main() {
     assert(runtime_fiber_stack_top(fiber_top - 16) == 0);
     assert(finalize(fiber) == 0);
     assert(finalize(other) == 0);
-    std::puts("PASS: AOT host-call arguments on active fiber stacks");
+    // Two threads may discover different targets hashing to the same still-empty dispatch slot.
+    // A published target must always identify the body written by the same thread.
+    static std::remove_pointer_t<decltype(E.cache)> cache[4096];
+    E.cache = cache;
+    E.base = 0x1000000;
+    E.size = 0x20000;
+    const UnitEntry units[] = {{0x1000, nullptr}, {0x11010, nullptr}};
+    void* bodies[] = {reinterpret_cast<void*>(0x10000), reinterpret_cast<void*>(0x20000)};
+    E.units = units; E.bodies = bodies; E.count = 2;
+    const uint64_t first = E.base + units[0].vaddr, second = E.base + units[1].vaddr;
+    auto slot = [](uint64_t a) { return ((a >> 4) ^ (a >> 16)) & 4095; };
+    assert(slot(first) == slot(second));
+    for (unsigned trial = 0; trial < 128; ++trial) {
+        auto& entry = cache[slot(first)];
+        entry = {};
+        std::atomic<unsigned> ready {0};
+        auto dispatch = [&](uint64_t target, void* expected) {
+            ready.fetch_add(1);
+            while (ready.load() != 2) std::this_thread::yield();
+            assert(bbr_lookup_c(target) == expected);
+        };
+        std::thread a(dispatch, first, bodies[0]), b(dispatch, second, bodies[1]);
+        a.join(); b.join();
+        assert((entry.target == first && entry.fn == bodies[0]) ||
+               (entry.target == second && entry.fn == bodies[1]));
+    }
+
+    // Check a unit spanning an inaccessible page: the image is incompatible, not a host fault.
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* unreadable = static_cast<unsigned char*>(mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    assert(unreadable != MAP_FAILED);
+    const UnitEntry inaccessible[] = {{0, nullptr}};
+    const uint64_t ends[] = {1}, hashes[] = {0};
+    uint8_t dirty[] = {0};
+    E.base = reinterpret_cast<uint64_t>(unreadable); E.size = page; E.count = 1;
+    E.units = inaccessible; E.ends = ends; E.ehashes = hashes; E.dirty_flags = dirty;
+    E.hooks.fallback = nullptr;
+    assert(!CheckImage());
+    munmap(unreadable, page);
+    std::puts("PASS: AOT host-call arguments on active fiber stacks, dispatch cache publication and incompatible image rejection");
 }

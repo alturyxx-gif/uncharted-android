@@ -22,6 +22,7 @@
 #include <setjmp.h>
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <thread>
 #include <vector>
@@ -83,6 +84,8 @@ struct Engine {
     const uint8_t* granular = nullptr;
     bool resume_entries = false;
     uint64_t base = 0, size = 0, text_end = 0;
+    struct HostUnit { uintptr_t pc; uint64_t guest; };
+    std::vector<HostUnit> host_units;
     AotHooks hooks {};
     std::mutex misses_lock;
     FILE* misses = nullptr;
@@ -149,6 +152,8 @@ bool EnterInside(GuestState* s, uint64_t target, Thread* t) {
     return false;
 }
 
+ssize_t ReadGuest(void* dest, uint64_t address, size_t size);
+
 void NoteMiss(const char* kind, uint64_t target, const GuestState* s) {
     std::lock_guard<std::mutex> guard(E.misses_lock);
     if (!E.misses) {
@@ -156,7 +161,7 @@ void NoteMiss(const char* kind, uint64_t target, const GuestState* s) {
         E.misses = std::fopen(path && *path ? path : "aot-misses.log", "a");
     }
     uint64_t ret = 0;
-    if (s->gregs[RSP]) std::memcpy(&ret, reinterpret_cast<const void*>(s->gregs[RSP]), sizeof(ret));
+    if (s->gregs[RSP]) ReadGuest(&ret, s->gregs[RSP], sizeof(ret));
     const uint64_t off = target - E.base;
     char line[256];
     const int n = std::snprintf(line, sizeof(line), "miss +%#" PRIx64 " kind=%s abs=%#" PRIx64 " ret=+%#" PRIx64 "\n",
@@ -262,6 +267,11 @@ void RunUntil(GuestState* s, uint64_t stop, Thread* t) {
     t->loop = outer;
 }
 
+ssize_t ReadGuest(void* dest, uint64_t address, size_t size) {
+    const iovec local {dest, size}, remote {reinterpret_cast<void*>(address), size};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+}
+
 uint64_t Fnv(const unsigned char* p, uint64_t n) {
     uint64_t h = 1469598103934665603ull;
     for (uint64_t i = 0; i < n; ++i) {
@@ -284,23 +294,49 @@ void Dirty(uint64_t i) {
         if (!E.dirty_flags[j]) { __atomic_store_n(&E.dirty_flags[j], uint8_t(1), __ATOMIC_RELEASE); E.dirty_units.fetch_add(1); }
 }
 
+// Validation runs before guest entry, while the linked image and thunk mappings are fixed.
+// Readability comes from the process map instead of one process_vm_readv syscall per unit,
+// which is unavailable under user-mode QEMU and may be filtered on some Android builds.
+struct ReadableRange { uint64_t start, end; };
+std::vector<ReadableRange> ReadableMappings() {
+    std::vector<ReadableRange> ranges;
+    FILE* maps = std::fopen("/proc/self/maps", "r");
+    if (!maps) return ranges;
+    char line[1024], permissions[5];
+    unsigned long long start, end;
+    while (std::fgets(line, sizeof(line), maps)) {
+        if (std::sscanf(line, "%llx-%llx %4s", &start, &end, permissions) != 3 || permissions[0] != 'r') continue;
+        if (!ranges.empty() && ranges.back().end == start) ranges.back().end = end;
+        else ranges.push_back({start, end});
+    }
+    std::fclose(maps);
+    return ranges;
+}
+bool Readable(const std::vector<ReadableRange>& ranges, uint64_t address, size_t size) {
+    const auto next = std::upper_bound(ranges.begin(), ranges.end(), address,
+                                       [](uint64_t at, const ReadableRange& r) { return at < r.start; });
+    if (next == ranges.begin()) return false;
+    const auto& r = *(next - 1);
+    return address >= r.start && address < r.end && size <= r.end - address;
+}
+
 // Every unit's bytes against the live image: a unit built from other bytes (another resolution patch, a patch the
 // library was not built with) must not run; it goes to the fallback CPU.
 bool CheckImage() {
     if (!E.ehashes || !E.dirty_flags) { std::fprintf(stderr, "AOT: the library has no exact unit hashes or dirty flags\n"); return false; }
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> bad;
+    const auto mappings = ReadableMappings();
+    if (mappings.empty()) { std::fprintf(stderr, "AOT: unable to read live image mappings\n"); return false; }
     for (uint64_t i = 0; i < E.count; ++i) {
         const uint64_t lo = E.units[i].vaddr, hi = UnitEnd(i);
-        if (hi > E.size || lo >= hi) { bad.push_back(i); continue; }
-        if (Fnv(reinterpret_cast<const unsigned char*>(E.base + lo), hi - lo) != E.ehashes[i]) bad.push_back(i);
+        if (hi > E.size || lo >= hi || hi - lo > (16ull << 20)) { bad.push_back(i); continue; }
+        // The thunk arena is separate from the linked image and may not be mapped on an incompatible run.
+        if (lo > UINT64_MAX - E.base || !Readable(mappings, E.base + lo, hi - lo) ||
+            Fnv(reinterpret_cast<const unsigned char*>(E.base + lo), hi - lo) != E.ehashes[i]) bad.push_back(i);
     }
-    if (bad.size() * 4 > E.count) {
-        std::fprintf(stderr, "AOT: %zu of %" PRIu64 " units differ from the image: the library was built from another executable\n",
-                     bad.size(), E.count);
-        return false;
-    }
-    for (uint64_t i : bad) Dirty(i);
+    const bool reject = (!E.hooks.fallback && !bad.empty()) || bad.size() * 4 > E.count;
+    if (!reject) for (uint64_t i : bad) Dirty(i);
     if (const char* dbg = std::getenv("BB_AOT_DEBUG"))
         for (uint64_t i : bad) {
             std::printf("AOT:   unit +%#" PRIx64 "..+%#" PRIx64 " differs from the image\n", E.units[i].vaddr, UnitEnd(i));
@@ -308,11 +344,18 @@ bool CheckImage() {
                 char path[512];
                 std::snprintf(path, sizeof(path), "%s/unit-%" PRIx64 ".bin", dbg, E.units[i].vaddr);
                 if (FILE* f = std::fopen(path, "wb")) {
-                    std::fwrite(reinterpret_cast<const void*>(E.base + E.units[i].vaddr), 1, UnitEnd(i) - E.units[i].vaddr, f);
+                    const uint64_t n = UnitEnd(i) - E.units[i].vaddr;
+                    if (n <= (16ull << 20) && E.units[i].vaddr <= UINT64_MAX - E.base &&
+                        Readable(mappings, E.base + E.units[i].vaddr, n))
+                        std::fwrite(reinterpret_cast<const void*>(E.base + E.units[i].vaddr), 1, n, f);
                     std::fclose(f);
                 }
             }
         }
+    if (reject) {
+        std::fprintf(stderr, "AOT: %zu of %" PRIu64 " units differ from the live image; rejecting incompatible library\n", bad.size(), E.count);
+        return false;
+    }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("AOT: image checked in %.0f ms: %" PRIu64 " units, %zu differ, %" PRIu64 " units (with their functions) on the fallback\n",
                 ms, E.count, bad.size(), E.dirty_units.load());
@@ -338,6 +381,7 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
     const uint64_t known = 1 | 2 | 16 | 32 | 64;  // resume entries, dirty check, granular entries, dispatch cache, register calls
     if (*flags & ~known) { std::fprintf(stderr, "AOT: %s: unknown ABI flags %#" PRIx64 "\n", path, *flags & ~known); return -1; }
     if (!(*flags & 2)) { std::fprintf(stderr, "AOT: %s was built without the dirty check (--no-dirty-check): refused\n", path); return -1; }
+    if (!*count) { std::fprintf(stderr, "AOT: %s has no compiled units\n", path); return -1; }
     E.count = *count;
     E.text_end = *text_end;
     E.ends = Sym<const uint64_t*>("bbr_unit_end");
@@ -358,6 +402,12 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
     *base = image_base;
     E.hooks = *hooks;
     if (!CheckImage()) return -1;
+    E.host_units.reserve(E.count * (E.bodies ? 2 : 1));
+    for (uint64_t i = 0; i < E.count; ++i) {
+        E.host_units.push_back({reinterpret_cast<uintptr_t>(E.units[i].fn), E.units[i].vaddr});
+        if (E.bodies) E.host_units.push_back({reinterpret_cast<uintptr_t>(E.bodies[i]), E.units[i].vaddr});
+    }
+    std::sort(E.host_units.begin(), E.host_units.end(), [](const auto& a, const auto& b) { return a.pc < b.pc; });
     E.on = true;
     if (std::getenv("BB_AOT_HOST_DUMP"))
         std::thread([] { for (;;) { std::this_thread::sleep_for(std::chrono::seconds(10)); DumpThreads(); } }).detach();
@@ -452,11 +502,64 @@ extern "C" int aot_describe_thread(char* out, size_t size) {
     Thread* t = t_self;
     if (!t) return 0;
     uint64_t ret = 0;
-    if (t->s.gregs[RSP]) std::memcpy(&ret, reinterpret_cast<const void*>(t->s.gregs[RSP]), sizeof(ret));
+    if (t->s.gregs[RSP]) ReadGuest(&ret, t->s.gregs[RSP], sizeof(ret));
     return std::snprintf(out, size, "  AOT: rip %#" PRIx64 " (+%#" PRIx64 "), return address +%#" PRIx64 ", rsp %#" PRIx64 ", rbp %#" PRIx64
                          ", gs %#" PRIx64 "; %" PRIu64 " host calls, %" PRIu64 " dispatches, %" PRIu64 " resumes, depth %u, in host call %d\n",
                          t->s.rip, t->s.rip - E.base, ret - E.base, t->s.gregs[RSP], t->s.gregs[RBP], t->s.gs_cached, t->host_calls,
                          t->dispatches, t->resumes, t->depth, t->in_host);
+}
+
+extern "C" int aot_describe_registers(char* out, size_t size) {
+    Thread* t = t_self;
+    if (!t || size < 512) return 0;
+    static const char* const names[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    size_t n = std::snprintf(out, size, "  AOT guest registers (last synchronized state):\n");
+    for (unsigned r = 0; r < 16 && n + 100 < size; r += 4) {
+        for (unsigned k = r; k < r + 4; ++k)
+            n += std::snprintf(out + n, size - n, "  %-3s=%016" PRIx64, names[k], t->s.gregs[k]);
+        n += std::snprintf(out + n, size - n, "\n");
+    }
+    return static_cast<int>(n);
+}
+extern "C" int aot_describe_stack(char* out, size_t size) {
+    if (!t_self || size < 64) return 0;
+    uint64_t words[512];
+    const ssize_t got = ReadGuest(words, t_self->s.gregs[RSP], sizeof(words));
+    if (got <= 0) return 0;
+    size_t n = std::snprintf(out, size, "  AOT guest stack image addresses:");
+    for (size_t i = 0, shown = 0; i < static_cast<size_t>(got) / 8 && shown < 32 && n + 32 < size; ++i) {
+        if (words[i] - E.base >= E.size) continue;
+        n += std::snprintf(out + n, size - n, " +%#" PRIx64, words[i] - E.base);
+        ++shown;
+    }
+    n += std::snprintf(out + n, size - n, "\n");
+    return static_cast<int>(n);
+}
+extern "C" int aot_describe_fault(char* out, size_t size, uintptr_t host_pc) {
+    if (!E.on || !host_pc || size < 128) return 0;
+    Dl_info info {}, unit {};
+    if (!dladdr(reinterpret_cast<void*>(host_pc), &info) || !dladdr(reinterpret_cast<void*>(E.units[0].fn), &unit) ||
+        info.dli_fbase != unit.dli_fbase) return 0;
+    const char* symbol = info.dli_sname;
+    const char* offset = symbol && !std::strncmp(symbol, "bbrc_", 5) ? symbol + 5 :
+                         symbol && !std::strncmp(symbol, "bbr_", 4) ? symbol + 4 : nullptr;
+    if (offset) {
+        char* end = nullptr;
+        const uint64_t guest = std::strtoull(offset, &end, 16);
+        if (end != offset && !*end && Find(guest))
+            return std::snprintf(out, size, "  AOT fault in guest unit +%#" PRIx64 " (host PC %#" PRIxPTR ", last sync follows)\n", guest, host_pc);
+    }
+    const auto next = std::upper_bound(E.host_units.begin(), E.host_units.end(), host_pc,
+                                       [](uintptr_t pc, const Engine::HostUnit& entry) { return pc < entry.pc; });
+    if (next != E.host_units.begin()) {
+        const auto& entry = *(next - 1);
+        return std::snprintf(out, size, "  AOT fault at host offset %#" PRIxPTR "; nearest preceding unit +%#" PRIx64
+                             " (host displacement %#" PRIxPTR ", last sync follows)\n",
+                             host_pc - reinterpret_cast<uintptr_t>(info.dli_fbase), entry.guest, host_pc - entry.pc);
+    }
+    return std::snprintf(out, size, "  AOT fault in compiled library at host offset %#" PRIxPTR " (last sync follows)\n",
+                         host_pc - reinterpret_cast<uintptr_t>(info.dli_fbase));
 }
 
 // ============================================================================== the functions the library calls ====
@@ -476,7 +579,10 @@ BBR_EXPORT void* bbr_lookup_c(uint64_t target) {
     void* body = E.bodies[u - E.units];
     if (E.cache) {
         auto& e = E.cache[((target >> 4) ^ (target >> 16)) & 4095];
-        if (__atomic_load_n(&e.target, __ATOMIC_RELAXED) == 0) {
+        // Claim the empty slot before writing its body; two guest threads may collide here.
+        // 1 is a reserved, non-executable guest address and cannot match an inline lookup.
+        uint64_t empty = 0;
+        if (__atomic_compare_exchange_n(&e.target, &empty, uint64_t(1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             e.fn = body;
             __atomic_store_n(&e.target, target, __ATOMIC_RELEASE);
         }
