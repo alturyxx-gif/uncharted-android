@@ -54,7 +54,7 @@ index 2be90c5..d01810e 100644
  };
  
 diff --git a/src/compile.cpp b/src/compile.cpp
-index cdfc712..b388373 100644
+index cdfc712..b3f730e 100644
 --- a/src/compile.cpp
 +++ b/src/compile.cpp
 @@ -155,6 +155,17 @@ bool emitTable(const std::vector<uint64_t>& ehHdrs, const std::vector<uint64_t>&
@@ -98,16 +98,17 @@ index cdfc712..b388373 100644
                                                                                                                  (std::find(granularFlags.begin(), granularFlags.end(), 1) != granularFlags.end() ? 16 : 0)), "bbr_abi_flags");
    new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, imageHash), "bbr_image_hash");
    new GlobalVariable(m, i32, true, GlobalValue::ExternalLinkage, ConstantInt::get(i32, kBbrAbiVersion), "bbr_abi_version");
-@@ -711,6 +729,8 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+@@ -711,6 +729,9 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
    lo.resumeEntries = opt.resumeEntries;
    lo.isKnownUnit = [&starts](uint64_t v) { return std::binary_search(starts.begin(), starts.end(), v); };
    lo.dirtyCheck = opt.dirtyCheck;
 +  lo.dispatchCache = opt.dispatchCache;
 +  lo.regCalls = opt.regCalls;
++  lo.tsoLse2 = liftOpt.tso && liftOpt.host == "oryon"; // Uncharted: LSE2 makes unaligned LDAPR/STLR atomic within 16 bytes
    if (!hookSites.empty()) lo.hookSites = &hookSites;
    lo.stableHookRefs = true; // a unit names a site by its address, not by its place in the catalog (delta rebuild: the table object defines the symbols)
    lo.unitIndex = [&starts](uint64_t v) -> int64_t { auto it = std::lower_bound(starts.begin(), starts.end(), v); return it != starts.end() && *it == v ? it - starts.begin() : -1; };
-@@ -733,7 +753,7 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+@@ -733,7 +754,7 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
      KeyHash& h = globalKey;
      h.str(BBR_COMPILER_VERSION); h.u64(img.base); h.u64(imageHash); h.u64(img.file.size());
      h.u64(opt.target.aarch64); h.u64(opt.target.opt); h.str(opt.target.cpu); h.str(opt.target.features);
@@ -172,6 +173,24 @@ index b69f77a..3d9de16 100644
        lo.liftBase = j.liftBase; lo.imageSize = j.imageSize; lo.fixedImageBase = true; lo.imageBase = j.liftBase;
        lo.aarch64 = false; lo.hiddenUnits = false; lo.calleeSaved = j.calleeSaved; lo.resumeEntries = j.resumeEntries; lo.storeFlagsAtCalls = true;
        lo.isKnownUnit = [](uint64_t) { return false; };
+diff --git a/src/lifter.cpp b/src/lifter.cpp
+index 4a993e1..37bbb0a 100644
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -138,7 +138,12 @@ HostFeatures makeHost(const std::string& profile) {
+   if (profile == "armv8.4") return f;
+   f.SupportsFlagM2 = 1; f.SupportsFRINTTS = 1; // Armv8.5 / Armv9.0 (8 Gen 2: X3, A715, A510)
+   if (profile == "armv9") return f;
+-  fprintf(stderr, "unknown host profile '%s' (armv8.2, armv8.4, armv9)\n", profile.c_str());
++  // Uncharted: Snapdragon 8 Elite (Oryon, S25 Ultra). /proc/cpuinfo: atomics lrcpc ilrcpc uscat flagm flagm2 frint fphp
++  // asimdhp asimddp i8mm bf16 rng ecv afp rpres, no SVE. Only what the LLVM lowering handles is given to the frontend:
++  // RNG, RPRES and AFP make FEX emit other IR (rdrand, reciprocal estimates, AFP scalar forms) that the lowering may not
++  // support; the compile summary's "units with bbr_trap" must stay 0. LLVM's own Oryon model (-mcpu=oryon-1) gets all.
++  if (profile == "oryon") return f;
++  fprintf(stderr, "unknown host profile '%s' (armv8.2, armv8.4, armv9, oryon)\n", profile.c_str());
+   exit(2);
+ }
+ 
 diff --git a/src/lower_impl.h b/src/lower_impl.h
 index f497269..8d4a506 100644
 --- a/src/lower_impl.h
@@ -695,14 +714,15 @@ index e96b1d3..6d24a49 100644
 +  }
  }
 diff --git a/src/lower_llvm.h b/src/lower_llvm.h
-index 8e6ed51..3d80e21 100644
+index 8e6ed51..748b3b4 100644
 --- a/src/lower_llvm.h
 +++ b/src/lower_llvm.h
-@@ -29,6 +29,10 @@ struct LowerOptions {
+@@ -29,6 +29,11 @@ struct LowerOptions {
    bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
    uint64_t imageBase = 0;
    bool vectorTso = false;
 +  bool callerDirtyCheck = true; // Uncharted: direct calls test the callee's dirty byte too (emitExit)
++  bool tsoLse2 = false;          // Uncharted: scalar TSO with FEAT_LSE2 (no alignment check; inline split fallback); --host oryon
 +  bool regCalls = false;         // Uncharted: register calling convention between units (docs: AOT_DESIGN.md, "Register calls"); abi flag 64
 +  bool dispatchCache = false;    // Uncharted: indirect calls/jumps look up bbr_dispatch_cache inline first (dispatchCacheFn)
 +  bool aliasTags = true;         // Uncharted: TBAA tags separate GuestState accesses from guest memory (tagAliasClasses)
@@ -710,10 +730,18 @@ index 8e6ed51..3d80e21 100644
    bool aarch64 = true;         // target: picks the few target-specific bits (yield hint)
    bool storeFlagsAtCalls = false; // also store NZCV before calls and returns (x86 flags are dead there; tail jumps always store)
 diff --git a/src/lower_ops.cpp b/src/lower_ops.cpp
-index 56b7590..93f3df6 100644
+index 56b7590..852ee0d 100644
 --- a/src/lower_ops.cpp
 +++ b/src/lower_ops.cpp
-@@ -53,25 +53,25 @@ Value* Lower::loadVal(Value* addr, unsigned bytes, bool fpr) {
+@@ -4,6 +4,7 @@
+ // Conventions: every GPR value is an i64 whose upper bits are what the JIT leaves there (a 32-bit op
+ // zero-extends; 8/16-bit ops run as 32-bit ops); FPR values are <2 x i64>.
+ #include "lower_impl.h"
++#include <llvm/IR/MDBuilder.h>
+ 
+ using namespace llvm;
+ 
+@@ -53,25 +54,25 @@ Value* Lower::loadVal(Value* addr, unsigned bytes, bool fpr) {
    auto ld = [&](Type* t) { auto* l = B.CreateAlignedLoad(t, p, Align(1)); l->setVolatile(vol); return l; };
    if (!fpr) return zx(ld(iN(bytes * 8)));
    if (bytes == 16) return ld(V128);
@@ -743,7 +771,7 @@ index 56b7590..93f3df6 100644
  }
  
  // LoadMem/StoreMem address: Addr + (Offset: none | inline constant, added as is | register, extended and scaled).
-@@ -815,7 +815,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+@@ -815,7 +816,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
        auto* load = B.CreateAlignedLoad(type, ptr, Align(1));
        load->setVolatile(true);
        if (m.O.vectorTso) B.CreateFence(AtomicOrdering::Acquire);
@@ -752,7 +780,40 @@ index 56b7590..93f3df6 100644
        return true;
      }
      if (size == 16) return false;
-@@ -857,7 +857,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+@@ -829,6 +830,32 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+       def(node, alignedLoad());
+       return true;
+     }
++    if (m.O.tsoLse2) {
++      // Uncharted: with FEAT_LSE2 (Oryon) LDAPR/LDAPUR at any address inside one 16-byte block is single-copy atomic, so
++      // the natural-alignment check and the helper call go. An access that crosses a 16-byte boundary would raise SIGBUS
++      // (measured on the S25 Ultra); it takes an inline plain load plus an acquire barrier instead, FEX's fallback after it
++      // backpatches such a site (x86 gives no atomicity guarantee across a cache line either; this is 16 bytes).
++      auto* fast = newBB("tso_load_lse2");
++      auto* slow = newBB("tso_load_split");
++      auto* done = newBB("tso_load_done");
++      auto* br = B.CreateCondBr(B.CreateICmpUGT(B.CreateAnd(addr, c64(15)), c64(16 - size)), slow, fast);
++      br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1, 2000));
++      B.SetInsertPoint(fast);
++      Value* a = alignedLoad();
++      B.CreateBr(done);
++      B.SetInsertPoint(slow);
++      auto* plain = B.CreateAlignedLoad(iN(size * 8), ptr, Align(1));
++      plain->setVolatile(true);
++      B.CreateFence(AtomicOrdering::Acquire);
++      Value* u = zx(plain);
++      B.CreateBr(done);
++      B.SetInsertPoint(done);
++      auto* value = B.CreatePHI(I64, 2);
++      value->addIncoming(a, fast);
++      value->addIncoming(u, slow);
++      def(node, value);
++      return true;
++    }
+     auto* aligned = newBB("tso_load_aligned");
+     auto* unaligned = newBB("tso_load_unaligned");
+     auto* done = newBB("tso_load_done");
+@@ -857,7 +884,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
      Value* value = A(o->Value);
      if (o->Class == RegClass::FPR) {
        if (m.O.vectorTso) B.CreateFence(AtomicOrdering::Release);
@@ -761,6 +822,30 @@ index 56b7590..93f3df6 100644
        auto* store = B.CreateAlignedStore(value, ptr, Align(1));
        store->setVolatile(true);
        return true;
+@@ -872,6 +899,23 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+       alignedStore();
+       return true;
+     }
++    if (m.O.tsoLse2) { // see OP_LOADMEMTSO: STLR/STLUR inside a 16-byte block, else a release barrier and a plain store
++      auto* fast = newBB("tso_store_lse2");
++      auto* slow = newBB("tso_store_split");
++      auto* done = newBB("tso_store_done");
++      auto* br = B.CreateCondBr(B.CreateICmpUGT(B.CreateAnd(addr, c64(15)), c64(16 - size)), slow, fast);
++      br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1, 2000));
++      B.SetInsertPoint(fast);
++      alignedStore();
++      B.CreateBr(done);
++      B.SetInsertPoint(slow);
++      B.CreateFence(AtomicOrdering::Release);
++      auto* plain = B.CreateAlignedStore(tr(value, size * 8), ptr, Align(1));
++      plain->setVolatile(true);
++      B.CreateBr(done);
++      B.SetInsertPoint(done);
++      return true;
++    }
+     auto* aligned = newBB("tso_store_aligned");
+     auto* unaligned = newBB("tso_store_unaligned");
+     auto* done = newBB("tso_store_done");
 diff --git a/src/lower_vector.cpp b/src/lower_vector.cpp
 index 463c77d..2e83e65 100644
 --- a/src/lower_vector.cpp
@@ -928,18 +1013,31 @@ index 463c77d..2e83e65 100644
    }
  
 diff --git a/src/main.cpp b/src/main.cpp
-index 553fc18..fe3c4cf 100644
+index 553fc18..68f8a53 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -229,6 +229,7 @@ static int recompRun(int argc, char** argv) {
+@@ -57,7 +57,9 @@ static void usage() {
+         "  --base <hex>         host address of image vaddr 0 (default 0x2b00000000: no plain constant of the game falls in it;\n"
+         "                       a multiple of 4 GB below 0x8000000000, so that it also fits a 39-bit address space; others are tried when it cannot be mapped)\n"
+ #endif
+-        "  --host <profile>     target features: armv8.2 | armv8.4 (default) | armv9\n"
++        "  --host <profile>     target features: armv8.2 | armv8.4 (default) | armv9 | oryon (also selects --cpu oryon-1)\n"
++        "  --cpu <name>         LLVM target CPU for code generation (default generic; scheduling model and extensions), e.g. oryon-1\n"
++        "  --cpu-features <s>   LLVM target features (default with --cpu: the CPU's own; else +v8.2a,+lse,+crc,+fp-armv8,+neon)\n"
+         "  --no-multiblock      one basic block per unit (FEX default is multiblock; the game ships Multiblock=1)\n"
+         "  --tso                lift with full TSO memory ordering\n"
+         "  --scalar-tso         scalar TSO only (Uncharted FEX default)\n"
+@@ -229,6 +231,9 @@ static int recompRun(int argc, char** argv) {
      else if (is("-O0")) cc.target.opt = 0;
      else if (is("-O1")) cc.target.opt = 1;
      else if (is("-O2")) cc.target.opt = 2;
 +    else if (is("-O3")) cc.target.opt = 3;
++    else if (is("--cpu")) cc.target.cpu = arg();
++    else if (is("--cpu-features")) cc.target.features = arg();
      else if (is("--shards")) { cc.shards = std::max(1, atoi(arg())); shardsSet = true; }
      else if (is("--granular")) { std::string g = arg(); if (g == "off") cc.granular = CompileOptions::Granular::Off; else if (g == "jumps") cc.granular = CompileOptions::Granular::Jumps; else if (g == "all") cc.granular = CompileOptions::Granular::All; else usageExit(); }
      else if (is("--granular-funcs")) cc.granularList = arg();
-@@ -251,6 +252,8 @@ static int recompRun(int argc, char** argv) {
+@@ -251,6 +256,8 @@ static int recompRun(int argc, char** argv) {
      else if (is("--flags-at-calls")) cc.storeFlagsAtCalls = true;
      else if (is("--resume-entries")) cc.resumeEntries = true;
      else if (is("--no-dirty-check")) cc.dirtyCheck = false;
@@ -948,3 +1046,11 @@ index 553fc18..fe3c4cf 100644
      else if (is("--no-callee-saved")) cc.calleeSaved = false;
      else if (is("--variants")) cc.variantPaths.push_back(arg());
      else if (is("--variant-report")) cc.variantReport = true;
+@@ -375,6 +382,7 @@ static int recompRun(int argc, char** argv) {
+   if (dump) return dumpFunction(img, funcs, strtoull(dumpArg.c_str(), nullptr, 16), co.lift);
+ #ifdef BB_RECOMP_LLVM
+   if (!cc.llPath.empty() || !cc.objPath.empty() || !cc.soPath.empty() || cc.planOnly || cc.unitsOnly || !cc.unitsDump.empty() || !cc.checkEntries.empty()) {
++    if (co.lift.host == "oryon" && cc.target.cpu.empty()) cc.target.cpu = "oryon-1"; // Uncharted: the S25 Ultra's core
+     cc.lift = co.lift; cc.jobs = co.jobs; cc.limit = co.limit; cc.every = co.every; cc.jobsFixed = jobsSet; cc.shardsFixed = shardsSet;
+     if (!shardsSet && !cc.llPath.empty() && cc.objPath.empty() && cc.soPath.empty()) cc.shards = 1;
+     cc.resume = resume;
