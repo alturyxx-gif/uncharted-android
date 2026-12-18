@@ -3418,12 +3418,39 @@ int main(int argc, char **argv) {
         printf("%" PRIu64 " of %" PRIu64 " imports missing\n",missing,import_count);
         return missing ? 20 : 0;
     }
-    image = runtime_image_map(round_page(size), PROT_READ | PROT_WRITE);
-    if (!image) image = allocate(round_page(size));
-    image_bytes = round_page(size);
 #ifndef _WIN32
-    reserve_thunk_arena(size); /* g2-arm64: before bbgpu_init (near_image_memory) */
+    const char *requested_cpu = getenv("BB_CPU");
+    const int strict_aot = requested_cpu && !strcmp(requested_cpu, "aot");
+#ifdef __ANDROID__
+    const int reserve_layout = 1;
+#else
+    const int reserve_layout = strict_aot;
 #endif
+    if (reserve_layout) {
+        /* Reserve the executable and thunk arena together. Another Android mapping
+         * can occupy the fixed arena even when the executable itself fits. */
+        const size_t arena_offset = (round_page(size) + (32u << 20) + 0xffff) & ~(size_t)0xffff;
+        const size_t arena_bytes = 16u << 20;
+        image = runtime_image_map(arena_offset + arena_bytes, PROT_NONE);
+        if (image) {
+            const int arena_prot = PROT_READ | PROT_WRITE | (strict_aot ? 0 : PROT_EXEC);
+            if (mprotect(image, round_page(size), PROT_READ | PROT_WRITE) ||
+                mprotect(image + arena_offset, arena_bytes, arena_prot))
+                fail("cannot protect reserved image and thunk layout");
+            thunk_arena = image + arena_offset;
+            thunk_arena_size = arena_bytes;
+        } else if (strict_aot) fail("cannot reserve contiguous AOT image and thunk layout");
+    }
+    if (!image)
+#endif
+    {
+        image = runtime_image_map(round_page(size), PROT_READ | PROT_WRITE);
+        if (!image) image = allocate(round_page(size));
+#ifndef _WIN32
+        reserve_thunk_arena(size); /* g2-arm64: before bbgpu_init (near_image_memory) */
+#endif
+    }
+    image_bytes = round_page(size);
 #ifdef _WIN32
     red_zone_reserve(image, round_page(size)); /* before bbgpu_init: the driver's allocations may fill its reach */
 #endif
