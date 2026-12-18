@@ -49,16 +49,33 @@ void bbr_unwound(uint64_t *state)
     abort();
 }
 
-void bbr_dispatch_tail(uint64_t *state)
+/* Indirect targets: a small direct-mapped cache in front of the unit table, as a
+ * runtime would have, so the indirect benchmark does not time a linear search. */
+static struct { uint64_t target; void (*entry)(uint64_t *); } dispatch_cache[64];
+
+static void (*find_unit(uint64_t target))(uint64_t *)
 {
+    const unsigned slot = (unsigned)(target >> 2) & 63;
+    if (dispatch_cache[slot].target == target) return dispatch_cache[slot].entry;
     for (uint64_t i = 0; i < bbr_unit_count; ++i) {
-        if (bbr_units[i].offset + bbr_image_base == state[RIP]) {
-            bbr_units[i].entry(state);
-            return;
+        if (bbr_units[i].offset + bbr_image_base == target) {
+            dispatch_cache[slot].target = target;
+            dispatch_cache[slot].entry = bbr_units[i].entry;
+            return bbr_units[i].entry;
         }
     }
-    fprintf(stderr, "Unresolved fixture unit %#" PRIx64 "\n", state[RIP]);
+    fprintf(stderr, "Unresolved fixture unit %#" PRIx64 "\n", target);
     abort();
+}
+
+void bbr_dispatch_tail(uint64_t *state)
+{
+    find_unit(state[RIP])(state);
+}
+
+void bbr_dispatch(uint64_t *state, uint64_t target)
+{
+    find_unit(target)(state);
 }
 
 static void initialize_reference(void)

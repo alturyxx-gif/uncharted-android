@@ -35,6 +35,13 @@ DECLARE(memory);
 DECLARE(atomic);
 DECLARE(direct);
 DECLARE(indirect);
+DECLARE(loop_integer);
+DECLARE(loop_flags);
+DECLARE(loop_simd);
+DECLARE(loop_memory);
+DECLARE(loop_atomic);
+DECLARE(loop_direct);
+DECLARE(loop_indirect);
 #define CALL(name, a, b, c) aot_##name(a, b, c)
 #endif
 
@@ -58,6 +65,37 @@ static int bench(void)
     uint64_t iterations = 100000;
     struct timespec start, end;
     uint64_t checksum;
+    // Looping kernels: one guest call runs the workload many times, so the result is
+    // the translated code's own cost per iteration (median of 5 timed calls).
+    static uint8_t buffer[64] = {0x23, 0x45};
+    uint64_t lanes[2] = {1, 2}, addend[2] = {3, 4};
+#define LOOP(name, b, c) \
+    do { \
+        const uint64_t n = 2000000; \
+        double best[5]; \
+        checksum = CALL(loop_##name, 1000, b, c); \
+        for (unsigned r = 0; r < 5; ++r) { \
+            if (clock_gettime(CLOCK_MONOTONIC, &start)) return 1; \
+            checksum ^= CALL(loop_##name, n, b, c); \
+            if (clock_gettime(CLOCK_MONOTONIC, &end)) return 1; \
+            best[r] = (double)elapsed_ns(start, end) / n; \
+        } \
+        for (unsigned x = 0; x < 5; ++x) \
+            for (unsigned y = x + 1; y < 5; ++y) \
+                if (best[y] < best[x]) { double t = best[x]; best[x] = best[y]; best[y] = t; } \
+        printf("loop_%s %.3f ns/iter checksum=%016" PRIx64 "\n", #name, best[2], checksum); \
+    } while (0)
+    LOOP(integer, 12345, 0);
+    LOOP(flags, 12345, 0x9e3779b97f4a7c15);
+    LOOP(simd, (uintptr_t)lanes, (uintptr_t)addend);
+    LOOP(memory, (uintptr_t)buffer, 5);
+    LOOP(atomic, (uintptr_t)&atomic_word, 3);
+    LOOP(direct, 12345, 0);
+    LOOP(indirect, 12345, 0);
+#undef LOOP
+    // AOT_LOOPS_ONLY: skip the per-call timings, which mostly measure the cost of entering
+    // guest code (and crash the FEX harness after ~100k calls; not investigated).
+    if (getenv("AOT_LOOPS_ONLY")) return 0;
     // Time guest calls after a warm-up. Include the adapter cost in each measurement.
 #define BENCH(name, a, b, c) \
     do { \
@@ -121,5 +159,23 @@ int main(int argc, char **argv)
                integer, flags, direct, indirect, simd, vec[0], vec[1], memory, atomic, word);
         for (unsigned j = 0; j < sizeof(bytes); ++j) printf("%02x", (unsigned)bytes[j]);
         putchar('\n');
+        const uint64_t n = 1 + i % 9;
+        uint8_t buf64[64];
+        for (unsigned j = 0; j < sizeof(buf64); ++j) buf64[j] = (uint8_t)(a >> (j % 8 * 8)) ^ (uint8_t)j;
+        uint64_t lv[2] = {a, b}, rv[2] = {b, a};
+        uint64_t aw = a;
+        const uint64_t l_integer = CALL(loop_integer, n, a, 0);
+        const uint64_t l_flags = CALL(loop_flags, n, a, b);
+        const uint64_t l_simd = CALL(loop_simd, n, (uintptr_t)lv, (uintptr_t)rv);
+        const uint64_t l_memory = CALL(loop_memory, n, (uintptr_t)buf64, b);
+        const uint64_t l_atomic = CALL(loop_atomic, n, (uintptr_t)&aw, b);
+        const uint64_t l_direct = CALL(loop_direct, n, a, 0);
+        const uint64_t l_indirect = CALL(loop_indirect, n, a, 0);
+        uint64_t digest = 0;
+        for (unsigned j = 0; j < sizeof(buf64); ++j) digest = digest * 131 + buf64[j];
+        printf("loop %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64
+               " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
+               l_integer, l_flags, l_simd, lv[0], lv[1], l_memory, digest, l_atomic, aw,
+               l_direct, l_indirect);
     }
 }

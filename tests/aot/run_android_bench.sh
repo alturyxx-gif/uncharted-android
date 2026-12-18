@@ -31,7 +31,7 @@ run() {
 }
 check_result() {
     local name=$1
-    tr -d '\r' < "$logs/$name.log" | grep -E '^[[:xdigit:]]{16} ' > "$logs/$name.values"
+    tr -d '\r' < "$logs/$name.log" | grep -E '^([[:xdigit:]]{16}|loop) ' > "$logs/$name.values"
     diff -u "$work/native.txt" "$logs/$name.values"
 }
 
@@ -48,20 +48,20 @@ done
 # run isolates the reference compiler's current default memory ordering.
 for tso in 1 0; do
     cache="$remote/cache-$tso"
-    fex="LD_LIBRARY_PATH=. FEX_TSOENABLED=$tso BB_FEX_CODE_CACHE=1 BB_FEX_CACHE_DIR=$cache"
+    fex="LD_LIBRARY_PATH=. FEX_TSOENABLED=$tso BB_FEX_CODE_CACHE=1 BB_FEX_CACHE_DIR=$cache AOT_LOOPS_ONLY=1"
     run "fex-$tso-correctness" "$fex BB_FEX_CACHE_GEN=0 $pin ./android-fex"
     check_result "fex-$tso-correctness"
     run "fex-$tso-prime" "$fex BB_FEX_CACHE_GEN=1 BB_FEX_CACHE_GEN_DELAY=2,8 AOT_CACHE_WAIT_SECONDS=12 $pin ./android-fex --bench"
 done
 for repeat in 1 2 3; do
     for mode in separate inline abi-inline; do
-        run "remill-$mode-$repeat" "LD_LIBRARY_PATH=./android-remill-$mode $pin ./android-remill-$mode/run --bench"
+        run "remill-$mode-$repeat" "AOT_LOOPS_ONLY=1 LD_LIBRARY_PATH=./android-remill-$mode $pin ./android-remill-$mode/run --bench"
     done
     for mode in reference reference-conservative; do
-        run "$mode-$repeat" "$pin ./android-$mode --bench"
+        run "$mode-$repeat" "AOT_LOOPS_ONLY=1 $pin ./android-$mode --bench"
     done
     for tso in 1 0; do
-        run "fex-$tso-warm-$repeat" "LD_LIBRARY_PATH=. FEX_TSOENABLED=$tso BB_FEX_CODE_CACHE=1 BB_FEX_CACHE_GEN=0 BB_FEX_CACHE_DIR=$remote/cache-$tso $pin ./android-fex --bench"
+        run "fex-$tso-warm-$repeat" "AOT_LOOPS_ONLY=1 LD_LIBRARY_PATH=. FEX_TSOENABLED=$tso BB_FEX_CODE_CACHE=1 BB_FEX_CACHE_GEN=0 BB_FEX_CACHE_DIR=$remote/cache-$tso $pin ./android-fex --bench"
         if ! grep -Eq 'FEX code cache: [1-9][0-9]* blocks, .* mapped in ' "$logs/fex-$tso-warm-$repeat.log"; then
             echo "FEX did not confirm persistent cache loading: fex-$tso-warm-$repeat.log" >&2
             exit 1

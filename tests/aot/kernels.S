@@ -73,4 +73,114 @@ function aot_indirect
     jmp *%rax
 end aot_indirect
 
+// Looping variants: the workload runs n (rdi > 0) times inside guest code, so a
+// measurement reflects the translated code rather than the cost of entering it.
+function aot_loop_integer
+    mov %rsi,%rax
+1:  imul $37,%rax,%rax
+    rol $13,%rax
+    xor %rdi,%rax
+    dec %rdi
+    jnz 1b
+    ret
+end aot_loop_integer
+
+function aot_loop_flags
+    xor %r8d,%r8d
+    mov %rsi,%rax
+1:  add %rdx,%rax
+    setc %cl
+    seto %r9b
+    movzbl %cl,%ecx
+    movzbl %r9b,%r9d
+    lea (%rcx,%r9,2),%rcx
+    add %rcx,%r8
+    rol $7,%rdx
+    dec %rdi
+    jnz 1b
+    xor %r8,%rax
+    ret
+end aot_loop_flags
+
+function aot_loop_simd
+    movdqu (%rsi),%xmm0
+    movdqu (%rdx),%xmm1
+1:  paddd %xmm1,%xmm0
+    pxor %xmm0,%xmm1
+    pshufd $0x39,%xmm0,%xmm0
+    dec %rdi
+    jnz 1b
+    movdqu %xmm0,(%rsi)
+    movq %xmm0,%rax
+    ret
+end aot_loop_simd
+
+// rsi: 64-byte buffer; unaligned 8-byte loads and stores inside it
+function aot_loop_memory
+    xor %eax,%eax
+    mov %rdx,%rcx
+1:  mov %rcx,%r8
+    and $31,%r8
+    mov (%rsi,%r8),%r9
+    xor %rax,%r9
+    add %r9,%rax
+    mov %r9,1(%rsi,%r8)
+    add $7,%rcx
+    dec %rdi
+    jnz 1b
+    ret
+end aot_loop_memory
+
+function aot_loop_atomic
+    xor %eax,%eax
+1:  mov %rdx,%rcx
+    lock xadd %rcx,(%rsi)
+    add %rcx,%rax
+    dec %rdi
+    jnz 1b
+    ret
+end aot_loop_atomic
+
+function aot_loop_direct
+    push %rbx
+    push %r12
+    sub $8,%rsp
+    mov %rdi,%rbx
+    mov %rsi,%r12
+1:  mov %r12,%rdi
+    mov %rbx,%rsi
+    call aot_integer
+    mov %rax,%r12
+    dec %rbx
+    jnz 1b
+    mov %r12,%rax
+    add $8,%rsp
+    pop %r12
+    pop %rbx
+    ret
+end aot_loop_direct
+
+function aot_loop_indirect
+    push %rbx
+    push %r12
+    push %r13
+    mov %rdi,%rbx
+    mov %rsi,%r12
+1:  lea aot_integer(%rip),%rax
+    lea aot_flags(%rip),%rcx
+    test $1,%bl
+    cmovne %rcx,%rax
+    mov %r12,%rdi
+    mov %rbx,%rsi
+    call *%rax
+    add %rax,%r12
+    dec %rbx
+    jnz 1b
+    mov %r12,%rax
+    pop %r13
+    pop %r12
+    pop %rbx
+    ret
+end aot_loop_indirect
+
 .section .note.GNU-stack,"",@progbits

@@ -72,3 +72,31 @@ Use the prepared image layout, module identities, and effective patches as compi
 Keep the renderer and the current CPU call sites stable. Extend the guest state and ABI to cover full flags, vector and FP state, segment bases and arbitrary valid resume points. The existing `GuestContext` is sufficient for its present fiber interface but is only a subset of architectural state. Verify signature-aware import and callback bridging, float and aggregate results, TLS, stack restoration, memory ordering and split atomics. Validate software faults, native-to-guest PC reporting, game unwinding, renderer page protection, and dynamic invalidation before gameplay. Prefer separate FEX profiling and recompilation until a complete state transfer can be demonstrated.
 
 The prototype has no launcher integration or gameplay backend. Physical device tests, instruction differential results, full collection support, and standalone gameplay benchmarks remain open.
+
+## Phone comparison (S25 Ultra, 2026-12-17)
+
+The first comparison timed seven tiny kernels (4–10 x86 instructions) one guest call at a time. Under QEMU that put the reference compiler 3.5x ahead of Remill, but each timing was dominated by the cost of entering guest code (state setup, dispatch), not by the translated code. `tests/aot/kernels.S` now also has looping versions (`aot_loop_*`): one guest call runs the workload n times, so a timing is the translated code's own cost per iteration. They are checked against the native x86 oracle like the other kernels (all variants match on desktop QEMU and on the phone). `AOT_LOOPS_ONLY=1` skips the per-call timings. The FEX harness crashes after ~100k short calls (jump to address 1 in the second kernel); not investigated, the loop timings avoid it.
+
+Pinned to a prime core (`taskset 80`, 4.47 GHz), median of 5 rounds, ns per loop iteration, all checksums equal:
+
+| Variant | integer | flags | SIMD | memory | atomic | direct call | indirect call |
+|---|---|---|---|---|---|---|---|
+| FEX, warm cache, TSO (port default) | 1.26 | 0.93 | **0.90** | 2.98 | 7.19 | **1.27** | **2.21** |
+| FEX, warm cache, no TSO | 1.13 | 0.93 | 1.01 | 1.83 | 7.20 | 1.28 | 2.21 |
+| Reference (FEX frontend + LLVM), relaxed | 1.48 | **0.52** | 3.38 | 1.58 | 7.19 | 3.86 | 4.94 |
+| Reference, conservative ABI | 1.51 | 0.45 | 3.37 | 1.58 | 7.19 | 4.08 | 5.29 |
+| Remill, intrinsics inlined | 1.52 | 0.68 | 5.55 | 3.01 | 7.20 | 3.82 | 7.47 |
+| Remill, inlined + ABI dead stores | 1.23 | 0.65 | 5.54 | 3.00 | 7.19 | 3.82 | 6.13 |
+| Remill, separate runtime (unpinned run) | 15.5 | 14.8 | 5.6 | 20.3 | 15.5 | 16.2 | 25.3 |
+
+Rounds varied by up to ±35%; the differences above that are larger than that are real. Logs: `uncharted-work/aot-bench/phone-loop-1805/` (full harness, unpinned, 3 rounds) and `phone-loop-pinned/`.
+
+Findings:
+
+- **Warm-cache FEX is not the slow baseline the plan assumed.** Neither compiler beats it overall. The reference is faster only on flag-heavy code (1.8x) and, without TSO, on memory (the fair comparison there is FEX without TSO: 1.83 vs 1.58). It is 3.7x slower on SIMD, 3x on direct calls and 2.2x on indirect calls.
+- **Why, in the reference's ARM64 output:** an XMM register is an `i64` pair in LLVM, so the SIMD loop moves both halves between general and vector registers every iteration (4 cross-domain moves). At every guest call it stores the guest registers to the state block, pushes the return address, calls the unit, reloads, and compares `rip` with the expected return. FEX keeps guest registers in host registers across blocks (static register allocation) and links blocks directly.
+- **Remill is out:** slower than the reference everywhere except flags, and 10x slower without cross-module inlining.
+- **Consequence for game code:** U1 alone has ~117k direct and ~33k dispatched calls, plus a lot of SIMD math, exactly where the reference loses most. As it stands, switching the game to it would likely make the CPU side slower than today's warm-cache FEX.
+- **What it would take to win:** keep vectors as LLVM vectors across blocks; a calling convention that passes guest registers in host registers between units (no state-block round trip per call); and only then whole-function optimisation can pay off. Those are changes to the compiler's lowering and ABI, not tuning.
+
+The phone is GPU-bound in the scenes measured so far (FPS follows the GPU clock), so even a faster CPU backend would mostly lower CPU load and heat, not raise FPS directly.
