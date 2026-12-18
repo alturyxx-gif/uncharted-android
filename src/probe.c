@@ -26,6 +26,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <malloc.h>
 #include <unistd.h>
 #include <signal.h>
@@ -889,6 +890,8 @@ static void note_varying(const unsigned char *at) {
     }
     varying_slots[varying_count++] = (uint64_t)(at - image);
 }
+/* A 64-bit host value (an address of the port's data or of a host function) for generated code: see emit_mov_imm64. */
+static void emit_mov_imm64(unsigned char *t, size_t *k, unsigned reg, uint64_t value);
 /* g2-arm64 (U1's job fiber crash, findings 2026-11-01): U1's game frame (0x49c5b0) reads the main
  * view's region table in 0x739b90 (per tracked entity the bitset of its region; the crash is its
  * movbe at 0x739ed2). The table and its bitsets live in the render frame arena (allocator 0x36):
@@ -933,7 +936,7 @@ static void install_u1_view_lock(uint64_t image_size) {
     const uint64_t state = (uint64_t)(uintptr_t)&u1_view_lock;
     const uint32_t tries = 20000; /* pause is wfe here (~100 us): a guard of ~2 s, never met */
 #define B(...) do { const unsigned char b_[] = {__VA_ARGS__}; memcpy(t + k, b_, sizeof(b_)); k += sizeof(b_); } while (0)
-#define STATE_R11() do { B(0x49, 0xbb); note_varying(t + k); memcpy(t + k, &state, 8); k += 8; } while (0) /* movabs r11, state */
+#define STATE_R11() emit_mov_imm64(t, &k, 11, (uint64_t)(uintptr_t)state) /* r11 = state */
     /* A, before the reader's loop: the moved lea, then the lock (reader_held when taken) */
     const uint64_t a = cave + k;
     B(0x4d, 0x8d, 0xb5, 0x60, 0x03, 0x00, 0x00);            /* lea r14, [r13+0x360] */
@@ -967,7 +970,7 @@ static void install_u1_view_lock(uint64_t image_size) {
      * 0x40_0000_0000) (r11 holds the loop's mask: rdx is the scratch here) */
     const uint64_t g = cave + k;
     B(0x48, 0x8b, 0x44, 0x10, 0x20);                        /* mov rax, [rax+rdx+0x20] */
-    B(0x48, 0xba); note_varying(t + k); memcpy(t + k, &state, 8); k += 8; /* movabs rdx, state */
+    emit_mov_imm64(t, &k, 2, (uint64_t)(uintptr_t)state); /* rdx = state */
     B(0x83, 0x7a, 0x08, 0x00);                              /* cmp dword [rdx+8], 0 */
     B(0x75); const size_t g_none = k; B(0x00);              /* jne none */
     B(0x48, 0x89, 0xc2);                                    /* mov rdx, rax */
@@ -1089,7 +1092,7 @@ static void install_u1_set_job_guard(uint64_t image_size) {
     B(0xe9);                                                /* jmp job + 6 */
     { const int32_t rel = (int32_t)((int64_t)(job + 6) - (int64_t)(cave + k + 4)); memcpy(t + k, &rel, 4); k += 4; }
     t[skip] = (unsigned char)(k - (skip + 1));
-    B(0x48, 0xb8); note_varying(t + k); memcpy(t + k, &skips, 8); k += 8; /* skip: movabs rax, &skips */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)skips); /* skip: movabs rax, &skips */
     B(0xf0, 0xff, 0x00);                                    /* lock inc dword [rax] */
     B(0xc3);                                                /* ret */
     /* The maker's store of the set, at +64 (rax is dead there: the next load overwrites it). */
@@ -1099,7 +1102,7 @@ static void install_u1_set_job_guard(uint64_t image_size) {
     B(0x49, 0x89, 0x5c, 0x24, 0x78);                        /* mov [r12+0x78], rbx: the set */
     B(0x48, 0x85, 0xdb);                                    /* test rbx, rbx */
     B(0x75); const size_t made = k; B(0x00);                /* jne made */
-    B(0x48, 0xb8); note_varying(t + k); memcpy(t + k, &nulls, 8); k += 8; /* movabs rax, &nulls */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)nulls); /* movabs rax, &nulls */
     B(0xf0, 0xff, 0x00);                                    /* lock inc dword [rax] */
     t[made] = (unsigned char)(k - (made + 1));
     B(0xc3);                                                /* made: ret */
@@ -1162,7 +1165,6 @@ static void install_u1_scene_guard(Segment *segments, uint64_t ns) {
                    pauses = (uint64_t)(uintptr_t)&u1_scene_wait_pauses,
                    skips = (uint64_t)(uintptr_t)&u1_scene_skips;
 #define B(...) do { const unsigned char b_[] = {__VA_ARGS__}; memcpy(t + k, b_, sizeof(b_)); k += sizeof(b_); } while (0)
-#define IMM64(v) do { note_varying(t + k); memcpy(t + k, &(v), 8); k += 8; } while (0)
     B(0x48, 0x8b, 0x43, 0x78);                              /* mov rax, [rbx+0x78] */
     B(0x48, 0x8b, 0x00);                                    /* mov rax, [rax]: the scene object */
     B(0x31, 0xc9);                                          /* xor ecx, ecx: the pauses */
@@ -1173,9 +1175,9 @@ static void install_u1_scene_guard(Segment *segments, uint64_t ns) {
     B(0x74); const size_t j_wait2 = k; B(0x00);             /* je wait */
     B(0x85, 0xc9);                                          /* test ecx, ecx */
     B(0x74); const size_t j_go = k; B(0x00);                /* je go: no wait */
-    B(0x48, 0xba); IMM64(waits);                            /* movabs rdx, &waits */
+    emit_mov_imm64(t, &k, 2, (uint64_t)(uintptr_t)waits);                            /* movabs rdx, &waits */
     B(0xf0, 0xff, 0x02);                                    /* lock inc dword [rdx] */
-    B(0x48, 0xba); IMM64(pauses);                           /* movabs rdx, &pauses */
+    emit_mov_imm64(t, &k, 2, (uint64_t)(uintptr_t)pauses);                           /* movabs rdx, &pauses */
     B(0xf0, 0x01, 0x0a);                                    /* lock add dword [rdx], ecx */
     t[j_go] = (unsigned char)(k - (j_go + 1));
     B(0x48, 0x8b, 0x90, 0xb8, 0x00, 0x00, 0x00);            /* go: mov rdx, [rax+0xb8] */
@@ -1196,10 +1198,9 @@ static void install_u1_scene_guard(Segment *segments, uint64_t ns) {
     B(0x48, 0x8b, 0x00);                                    /* mov rax, [rax] */
     B(0xeb); t[k] = (unsigned char)(check - (k + 1)); k++;  /* jmp check */
     t[j_skip] = (unsigned char)(k - (j_skip + 1));
-    B(0x48, 0xb8); IMM64(skips);                            /* skip: movabs rax, &skips */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)skips);                            /* skip: movabs rax, &skips */
     B(0xf0, 0xff, 0x00);                                    /* lock inc dword [rax] */
     B(0xc3);                                                /* ret: to the site, past the query */
-#undef IMM64
 #undef B
     if (k > cave_size) fail("the scene guard's stubs outgrew their cave");
     unsigned char *s = image + site - base;                 /* call the stub, then jmp past the old call */
@@ -1300,7 +1301,7 @@ static void install_dt_smooth(uint64_t image_size) {
     size_t k = sizeof(stub);
     memcpy(t, stub, k);
     const uint64_t state = (uint64_t)(uintptr_t)dt_state;
-    memcpy(t + 2, &state, 8);
+    { size_t k0 = 0; emit_mov_imm64(t, &k0, 0, state); } /* the stub's first 10 bytes: rax = state */
     memcpy(t + k, s->store, s->store_size);
     k += s->store_size;
     t[k++] = 0xe9;                                                       /* jmp site + store */
@@ -1351,7 +1352,7 @@ static void install_u3_particle_job_guard(uint64_t image_size) {
     B(0xe9);                                                /* jmp job + 6 */
     { const int32_t rel = (int32_t)((int64_t)(uintptr_t)(entry + 6) - (int64_t)(uintptr_t)(t + k + 4)); memcpy(t + k, &rel, 4); k += 4; }
     t[skip] = (unsigned char)(k - (skip + 1));
-    B(0x48, 0xb8); note_varying(t + k); memcpy(t + k, &skips, 8); k += 8; /* skip: movabs rax, &skips */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)skips); /* skip: movabs rax, &skips */
     B(0xf0, 0xff, 0x00);                                    /* lock inc dword [rax] */
     B(0xc3);                                                /* ret */
 #undef B
@@ -1405,7 +1406,7 @@ static void install_u3_hud_guard(uint64_t image_size) {
     size_t k = 0;
 #define B(...) do { const unsigned char b_[] = {__VA_ARGS__}; memcpy(t + k, b_, sizeof(b_)); k += sizeof(b_); } while (0)
     B(0x48, 0x83, 0xec, 0x08);                              /* sub rsp, 8: the host call's alignment */
-    B(0x48, 0xb8); memcpy(t + k, &host, 8); k += 8;          /* movabs rax, u3_hud_check */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)host);          /* movabs rax, u3_hud_check */
     B(0xff, 0xd0);                                          /* call rax */
     B(0x48, 0x83, 0xc4, 0x08);                              /* add rsp, 8 */
     B(0xe9);                                                /* jmp the HUD manager's creation */
@@ -1746,7 +1747,7 @@ static void install_guest_hooks(Segment *segments, uint64_t ns) {
             uintptr_t slot=(uintptr_t)h;
             size_t k=0;
             t[k++]=0x50;                                                /* push rax */
-            t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&slot,8); k+=8;        /* movabs rax, hook */
+            emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)slot);        /* movabs rax, hook */
             t[k++]=0xf0; t[k++]=0x48; t[k++]=0xff; t[k++]=0x00;         /* lock inc qword [rax] */
             t[k++]=0x48; t[k++]=0x89; t[k++]=0x78; t[k++]=0x08;         /* mov [rax+8], rdi */
             t[k++]=0x48; t[k++]=0x89; t[k++]=0x70; t[k++]=0x10;         /* mov [rax+16], rsi */
@@ -1796,6 +1797,44 @@ static void reserve_thunk_arena(size_t image_size) {
     thunk_arena=got; thunk_arena_size=ARENA;
 }
 #endif
+#ifndef _WIN32
+/* AOT inputs (BB_AOT_DUMP): image.bin (the mapped image), arena.bin (the used part of the thunk arena) and inputs.txt
+ * (addresses, code segments, varying slots with their values). See docs/AOT_RUNTIME_PLAN.md. */
+static void aot_dump_inputs(const char *dir, const char *image_path, uint64_t size, const Segment *segs, uint64_t nsegs,
+                            uint64_t entry) {
+    char path[4096];
+    mkdir(dir, 0755);
+    snprintf(path, sizeof path, "%s/image.bin", dir);
+    FILE *f = fopen(path, "wb");
+    int ok = f != NULL;
+    /* the segments at their offsets; the gaps between them are not readable (zeros in the file) */
+    for (uint64_t i = 0; ok && i < nsegs; ++i)
+        ok = fseek(f, (long)segs[i].address, SEEK_SET) == 0 &&
+             fwrite(image + segs[i].address, 1, segs[i].size, f) == segs[i].size;
+    if (ok) ok = ftruncate(fileno(f), (off_t)size) == 0;
+    if (f) fclose(f);
+    if (!ok) { printf("AOT dump: cannot write %s\n", path); return; }
+    snprintf(path, sizeof path, "%s/arena.bin", dir);
+    if ((f = fopen(path, "wb"))) { if (thunk_arena_used) fwrite(thunk_arena, 1, thunk_arena_used, f); fclose(f); }
+    snprintf(path, sizeof path, "%s/inputs.txt", dir);
+    if (!(f = fopen(path, "w"))) return;
+    fprintf(f, "image_path %s\nimage_base %#" PRIx64 "\nimage_size %#" PRIx64 "\nentry %#" PRIx64 "\n", image_path,
+            (uint64_t)(uintptr_t)image, size, entry);
+    fprintf(f, "arena_base %#" PRIx64 "\narena_used %#zx\nthunk_placed_by_search %d\n",
+            (uint64_t)(uintptr_t)thunk_arena, thunk_arena_used, thunk_placed_by_search);
+    for (uint64_t i = 0; i < nsegs; ++i)
+        fprintf(f, "segment %#" PRIx64 " %#" PRIx64 " %" PRIu64 "\n", segs[i].address, segs[i].size, segs[i].flags);
+    for (size_t i = 0; i < varying_count; ++i) {
+        uint64_t v;
+        memcpy(&v, image + varying_slots[i], 8);
+        fprintf(f, "varying %#" PRIx64 " %#" PRIx64 "\n", varying_slots[i], v);
+    }
+    fclose(f);
+    printf("AOT dump: %s (image %#" PRIx64 " bytes at %p, thunk arena %#zx bytes at %p, %zu varying slots%s)\n", dir, size,
+           (void *)image, thunk_arena_used, (void *)thunk_arena, varying_count,
+           thunk_placed_by_search ? ", some thunks placed by search" : "");
+}
+#endif
 static unsigned char *near_image_memory(size_t size) {
     unsigned char *memory=NULL;
 #ifndef _WIN32
@@ -1833,6 +1872,45 @@ static unsigned char *near_image_memory(size_t size) {
     }
 #endif
     return memory;
+}
+
+/* 64-bit host values in generated code come from a pool next to the thunks: `mov reg, [rip + disp32]` plus a 3-byte nop,
+ * the length of the `movabs reg, imm64` it replaces, so every hand-computed jump around it stays valid. The code bytes are
+ * then the same in every run (the pool sits at a fixed distance from the image) and only the pool's data differs:
+ * ahead-of-time compiled code reads it like any other memory (docs/AOT_RUNTIME_PLAN.md 1.4), and FEX's code cache needs no
+ * exclusions for it. A slot out of rel32 reach (no thunk arena, a far allocation) falls back to the movabs, noted as varying.
+ * Flags are untouched either way. */
+static uint64_t *imm_pool;
+static size_t imm_pool_used, imm_pool_cap;
+static uint64_t *imm_pool_slot(uint64_t value) {
+    if (!imm_pool || imm_pool_used == imm_pool_cap) {
+        unsigned char *p = near_image_memory(4096);
+        if (!p) return NULL;
+        imm_pool = (uint64_t *)p;
+        imm_pool_used = 0;
+        imm_pool_cap = 4096 / 8;
+    }
+    imm_pool[imm_pool_used] = value;
+    return &imm_pool[imm_pool_used++];
+}
+static void emit_mov_imm64(unsigned char *t, size_t *k, unsigned reg, uint64_t value) {
+    unsigned char *at = t + *k;
+    uint64_t *slot = imm_pool_slot(value);
+    const int64_t disp = slot ? (int64_t)((uintptr_t)slot - (uintptr_t)(at + 7)) : 0;
+    if (!slot || disp != (int64_t)(int32_t)disp) {
+        at[0] = (unsigned char)(0x48 | (reg >= 8 ? 1 : 0)); /* movabs reg, imm64 (REX.B) */
+        at[1] = (unsigned char)(0xb8 + (reg & 7));
+        note_varying(at + 2);
+        memcpy(at + 2, &value, 8);
+    } else {
+        const int32_t d = (int32_t)disp;
+        at[0] = (unsigned char)(0x48 | (reg >= 8 ? 4 : 0)); /* mov reg, [rip + disp32] (REX.R) */
+        at[1] = 0x8b;
+        at[2] = (unsigned char)(0x05 | ((reg & 7) << 3));
+        memcpy(at + 3, &d, 4);
+        at[7] = 0x0f; at[8] = 0x1f; at[9] = 0x00; /* nop dword [rax] */
+    }
+    *k += 10;
 }
 /* Finds `pattern` (hex bytes, "??" = any byte) in the executable segments: returns the number of
  * matches and the first one (an image offset) in *found; the pattern length goes to *length. */
@@ -1927,10 +2005,10 @@ static void install_game_callbacks(Segment *segments, uint64_t ns, uint64_t imag
         t[k++]=0x48; t[k++]=0x89; t[k++]=0xf2;                      /* mov rdx, rsi */
         /* g2-arm64: through FEX's veneer on ARM64 (the function itself on x86-64) */
         const uintptr_t base=(uintptr_t)image, host=guest_host_function((const void *)c->callback,c->name,GUEST_ABI_MS);
-        t[k++]=0x49; t[k++]=0xb8; memcpy(t+k,&base,8); k+=8;        /* movabs r8, image */
+        emit_mov_imm64(t, &k, 8, (uint64_t)(uintptr_t)base);        /* movabs r8, image */
         t[k++]=0x4d; t[k++]=0x89; t[k++]=0xf1;                      /* mov r9, r14 */
         t[k++]=0x48; t[k++]=0x89; t[k++]=0x5c; t[k++]=0x24; t[k++]=0x20; /* mov [rsp+0x20], rbx (regs) */
-        t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;        /* movabs rax, callback */
+        emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)host);        /* movabs rax, callback */
         t[k++]=0xff; t[k++]=0xd0;                                   /* call rax */
         for (int x=0;x<8;++x) {                                     /* movdqu xmmx, [rsp+0x30+16x] */
             const uint32_t disp=0x30u+16u*(uint32_t)x;
@@ -2164,7 +2242,7 @@ static void install_counter_log(uint64_t image_size) {
 #define APPEND(skip_positive)                                                                      \
     do {                                                                                           \
         if (skip_positive) { B(0x48, 0x85, 0xf6); B(0x7f); jg_at = k; B(0x00); } /* test rsi; jg */ \
-        B(0x48, 0xb8); note_varying(t + k); memcpy(t + k, &log_base, 8); k += 8; /* movabs rax, ring */ \
+        emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)log_base); /* movabs rax, ring */ \
         B(0x48, 0x83, 0x78, 0x08, 0x00); B(0x75); jne_at = k; B(0x00); /* frozen? */             \
         B(0xb9, 0x01, 0x00, 0x00, 0x00);                        /* mov ecx, 1 */                  \
         B(0xf0, 0x48, 0x0f, 0xc1, 0x08);                        /* lock xadd [rax], rcx */        \
@@ -2307,7 +2385,7 @@ static void install_counter_quarantine(uint64_t image_size) {
     const uint64_t state = (uint64_t)(uintptr_t)&counter_quarantine;
     const uint32_t mask = size - 1;
 #define B(...) do { const unsigned char b_[] = {__VA_ARGS__}; memcpy(t + k, b_, sizeof(b_)); k += sizeof(b_); } while (0)
-    B(0x48, 0xb8); note_varying(t + k); memcpy(t + k, &state, 8); k += 8; /* movabs rax, state */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)state); /* movabs rax, state */
     B(0x31, 0xc9);                                          /* xor ecx, ecx */
     const size_t loop = k;
     B(0x48, 0x39, 0x7c, 0xc8, 0x08);                        /* cmp [rax+rcx*8+8], rdi */
@@ -2440,7 +2518,7 @@ static void patch_u1_sticky(uint64_t image_size) {
     if (!host) return;
     t[k++]=0xc5; t[k++]=0xf9; t[k++]=0x7e; t[k++]=0xc7;  /* vmovd edi, xmm0 */
 #endif
-    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8; /* movabs rax, u1_sticky_step */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)host); /* movabs rax, u1_sticky_step */
     t[k++]=0xff; t[k++]=0xd0;                            /* call rax: u1_sticky_step(xmm0) */
     for (int n=0;n<16;++n) {
         const int32_t disp=n*16;
@@ -2590,7 +2668,7 @@ static void patch_job_lock_wait_us(uint64_t image_size) {
     k+=jump_abs(t+k,not_worker);                                         /* not a worker */
     static const unsigned char args[]={0x4c,0x89,0xff,0x4c,0x89,0xf6,0x89,0xda}; /* rdi=r15 (the counter), rsi=r14, edx=ebx */
     memcpy(t+k,args,sizeof(args)); k+=sizeof(args);
-    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;                /* movabs rax, job_lock_wait */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)host);                /* movabs rax, job_lock_wait */
     t[k++]=0xff; t[k++]=0xd0;                                           /* call rax (rsp aligned as at the original call) */
     t[k++]=0x84; t[k++]=0xc0;                                           /* test al,al */
     t[k++]=0x74; t[k++]=0x0e;                                           /* jz suspend */
@@ -2640,7 +2718,7 @@ static void patch_job_lock_wait(uint64_t image_size) {
     k+=jump_abs(t+k,not_worker);                                         /* not a worker */
     static const unsigned char args[]={0x48,0x89,0xdf,0x90,0x4c,0x89,0xfe,0x44,0x89,0xf2}; /* rdi=rbx (the counter), rsi=r15, edx=r14d */
     memcpy(t+k,args,sizeof(args)); k+=sizeof(args);
-    t[k++]=0x48; t[k++]=0xb8; memcpy(t+k,&host,8); k+=8;                /* movabs rax, job_lock_wait */
+    emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)host);                /* movabs rax, job_lock_wait */
     t[k++]=0xff; t[k++]=0xd0;                                           /* call rax (rsp aligned as at the original calls) */
     t[k++]=0x84; t[k++]=0xc0;                                           /* test al,al */
     t[k++]=0x74; t[k++]=0x0e;                                           /* jz suspend */
@@ -2701,7 +2779,7 @@ static void patch_job_resume_wake(uint64_t image_size, int64_t submit_at) {
         B(0x48,0x85,0xff);                                                  /* test rdi,rdi */
         B(0x74); const size_t skip=k; B(0x00);                              /* jz skip */
         B(0x48,0x83,0xef,0x80);                                             /* sub rdi,-0x80: the condition variable */
-        B(0x48,0xb8); memcpy(t+k,&stub,8); k+=8;                            /* movabs rax, the broadcast stub */
+        emit_mov_imm64(t, &k, 0, (uint64_t)(uintptr_t)stub);                            /* movabs rax, the broadcast stub */
         B(0xff,0xd0);                                                       /* call rax */
         t[skip]=(unsigned char)(k-(skip+1));
         B(0x48,0x8d,0x65,0xb8);                                             /* lea rsp,[rbp-72] */
@@ -3300,7 +3378,7 @@ int main(int argc, char **argv) {
         uintptr_t handler = guest_host_function((const void *)unresolved, "unresolved import", GUEST_ABI_SYSV);
         t[0] = 0x48; t[1] = 0x89; t[2] = 0xfe; /* mov rsi,rdi: preserve arg0 */
         t[3] = 0xbf; memcpy(t + 4, &index, 4);
-        t[8] = 0x48; t[9] = 0xb8; memcpy(t + 10, &handler, 8);
+        t[8] = 0x48; t[9] = 0xb8; memcpy(t + 10, &handler, 8); /* not near the image: movabs (unresolved imports only) */
         t[18] = 0xff; t[19] = 0xe0;
     }
     for (uint64_t i = 0; i < nr; ++i) {
@@ -3396,6 +3474,14 @@ int main(int argc, char **argv) {
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     printf("Guest image at %p\n", (void *)image);
+    /* AOT: BB_AOT_DUMP=<dir> writes the code as it runs from here on (the mapped image after relocations and the code
+     * patches, the thunk arena, the run-time-varying slots) as the input for the ahead-of-time compiler
+     * (docs/AOT_RUNTIME_PLAN.md, 1.4/1.9). */
+    if (getenv("BB_AOT_DUMP")) {
+#ifndef _WIN32
+        aot_dump_inputs(getenv("BB_AOT_DUMP"), argv[1], round_page(size), segments, ns, entry);
+#endif
+    }
     /* g2-arm64: FEX's code cache for this image (on unless BB_FEX_CODE_CACHE=0) and the JIT stats (BB_JIT_STATS;
      * guest_cpu_fex.cpp): the code is final here, and no guest code has run yet. */
     {
