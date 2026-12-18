@@ -2525,6 +2525,7 @@ static ABI void u1_sticky_step_bits(uint32_t bits) {
     memcpy(&dt,&bits,sizeof(dt));
     u1_sticky_step(dt);
 }
+static size_t jump_abs(unsigned char *t, uint64_t target);
 static void patch_u1_sticky(uint64_t image_size) {
     const char *env=getenv("BB_U1_STICKY"), *settle_env=getenv("BB_U1_SETTLE"), *damping_env=getenv("BB_U1_DAMPING");
     const int sticky=!(env && env[0]=='0'), settle=!(settle_env && settle_env[0]=='0'),
@@ -2604,7 +2605,7 @@ static void patch_u1_sticky(uint64_t image_size) {
     memcpy(t+k,restore,sizeof(restore)); k+=sizeof(restore);
     memcpy(t+k,p,6); k+=6;                               /* push rbp; mov rbp,rsp; push r14 */
     const uint64_t back=(uint64_t)(uintptr_t)(p+6);
-    t[k++]=0xff; t[k++]=0x25; memset(t+k,0,4); k+=4; memcpy(t+k,&back,8); k+=8; /* jmp [rip]: p+6 */
+    k+=jump_abs(t+k,back); /* jmp to p+6, relative when the fixed thunk arena is used */
     const int32_t to=(int32_t)((int64_t)(uintptr_t)t-(int64_t)(uintptr_t)(p+5));
     p[0]=0xe9; memcpy(p+1,&to,4); p[5]=0x90;
     if (u1_sticky_omega)
