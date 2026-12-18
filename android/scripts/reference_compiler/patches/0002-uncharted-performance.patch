@@ -1,0 +1,621 @@
+diff --git a/src/asmtest.cpp b/src/asmtest.cpp
+index e3604b6..fa01257 100644
+--- a/src/asmtest.cpp
++++ b/src/asmtest.cpp
+@@ -820,7 +820,7 @@ int main(int argc, char** argv) {
+     else if (is("--out")) outFile = arg();
+     else if (is("--filter")) filter = arg();
+     else if (is("--jobs")) jobs = std::max(1, atoi(arg()));
+-    else if (is("-O0")) opt = 0; else if (is("-O1")) opt = 1; else if (is("-O2")) opt = 2;
++    else if (is("-O0")) opt = 0; else if (is("-O1")) opt = 1; else if (is("-O2")) opt = 2; else if (is("-O3")) opt = 3;
+     else if (is("-v")) verbose = true;
+     else if (is("--list")) listAll = true;
+     else if (is("--resume-selftest")) resumeTest = true;
+diff --git a/src/codegen.cpp b/src/codegen.cpp
+index dd4ad75..1c8d9ca 100644
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -2,6 +2,7 @@
+ #include "progress.h"
+ #include "codegen.h"
+ 
++#include <cstdlib>
+ #include <llvm/Analysis/CGSCCPassManager.h>
+ #include <llvm/Analysis/LoopAnalysisManager.h>
+ #include <llvm/IR/LegacyPassManager.h>
+@@ -82,8 +83,15 @@ void optimizeModule(Module& m, TargetMachine& tm, int level) {
+   const char* o1 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,dse,adce,simplifycfg)";
+   const char* o2 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,correlated-propagation,reassociate,gvn,"
+                    "dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,instcombine<no-verify-fixpoint>)";
++  // O3 (Uncharted change): inline small units into their callers within the shard (the state round trip of a guest call,
++  // registers to `s` and back, then folds away), then hoist loop invariants. Spin-wait loads are volatile already (quietLoop).
++  const char* o3 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>),"
++                   "cgscc(inline,function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,gvn,dse)),"
++                   "function(correlated-propagation,reassociate,loop-mssa(licm),gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,"
++                   "instcombine<no-verify-fixpoint>)";
+   ModulePassManager mpm;
+-  if (auto e = pb.parsePassPipeline(mpm, level == 1 ? o1 : o2)) {
++  const char* o3env = getenv("BBR_O3_PIPELINE"); // experiment: override the O3 pipeline text
++  if (auto e = pb.parsePassPipeline(mpm, level == 1 ? o1 : level == 2 ? o2 : (o3env && *o3env ? o3env : o3))) {
+     bbrError("bad pass pipeline: %s", toString(std::move(e)).c_str());
+     return;
+   }
+diff --git a/src/codegen.h b/src/codegen.h
+index 2be90c5..d01810e 100644
+--- a/src/codegen.h
++++ b/src/codegen.h
+@@ -9,7 +9,7 @@ namespace llvm { class Module; class TargetMachine; class raw_pwrite_stream; }
+ 
+ struct TargetSpec {
+   bool aarch64 = true;           // false: x86-64 host (ASM test runner, PC-side checks)
+-  int opt = 1;                   // 0, 1 or 2
++  int opt = 1;                   // 0, 1, 2 or 3 (3: O2 plus inlining of units within a shard and loop-invariant hoisting)
+   std::string cpu, features;     // empty: defaults (aarch64: generic + v8.2a + LSE; x86-64: the host's)
+ };
+ 
+diff --git a/src/compile.cpp b/src/compile.cpp
+index cdfc712..c563728 100644
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -272,7 +272,7 @@ bool emitTable(const std::vector<uint64_t>& ehHdrs, const std::vector<uint64_t>&
+       al->setVisibility(GlobalValue::HiddenVisibility);
+     }
+   }
+-  new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, (opt.resumeEntries ? 1 : 0) | (opt.dirtyCheck ? 2 : 0) | (haveVariants ? 4 : 0) | (haveHooks ? 8 : 0) |
++  new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, (opt.resumeEntries ? 1 : 0) | (opt.dirtyCheck ? 2 : 0) | (opt.dispatchCache ? 32 : 0) | (haveVariants ? 4 : 0) | (haveHooks ? 8 : 0) |
+                                                                                                                 (std::find(granularFlags.begin(), granularFlags.end(), 1) != granularFlags.end() ? 16 : 0)), "bbr_abi_flags");
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, imageHash), "bbr_image_hash");
+   new GlobalVariable(m, i32, true, GlobalValue::ExternalLinkage, ConstantInt::get(i32, kBbrAbiVersion), "bbr_abi_version");
+@@ -711,6 +711,7 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+   lo.resumeEntries = opt.resumeEntries;
+   lo.isKnownUnit = [&starts](uint64_t v) { return std::binary_search(starts.begin(), starts.end(), v); };
+   lo.dirtyCheck = opt.dirtyCheck;
++  lo.dispatchCache = opt.dispatchCache;
+   if (!hookSites.empty()) lo.hookSites = &hookSites;
+   lo.stableHookRefs = true; // a unit names a site by its address, not by its place in the catalog (delta rebuild: the table object defines the symbols)
+   lo.unitIndex = [&starts](uint64_t v) -> int64_t { auto it = std::lower_bound(starts.begin(), starts.end(), v); return it != starts.end() && *it == v ? it - starts.begin() : -1; };
+@@ -733,7 +734,7 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+     KeyHash& h = globalKey;
+     h.str(BBR_COMPILER_VERSION); h.u64(img.base); h.u64(imageHash); h.u64(img.file.size());
+     h.u64(opt.target.aarch64); h.u64(opt.target.opt); h.str(opt.target.cpu); h.str(opt.target.features);
+-    h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3); h.u64((uint64_t)opt.granular);
++    h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3 | (uint64_t)opt.dispatchCache << 4); h.u64((uint64_t)opt.granular);
+     h.u64(liftOpt.multiblock | liftOpt.tso << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6 | liftOpt.scalarTsoOnly << 7); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+diff --git a/src/compile.h b/src/compile.h
+index 81e5bbb..e169b98 100644
+--- a/src/compile.h
++++ b/src/compile.h
+@@ -33,6 +33,7 @@ struct CompileOptions {
+   bool storeFlagsAtCalls = false; // see LowerOptions
+   bool calleeSaved = true;        // see LowerOptions
+   bool dirtyCheck = true;         // every unit tests bbr_dirty[its index] first (--no-dirty-check)
++  bool dispatchCache = false;     // Uncharted: inline bbr_dispatch_cache lookup at indirect calls/jumps (--dispatch-cache); abi flag 32
+   bool resumeEntries = false;     // see LowerOptions
+   // Granular entries (docs/RECOMP_ABI.md, "Granular entries"): units that can be entered at every instruction boundary. Jumps (default): the functions
+   // with a table-like indirect jump whose cases are not known for sure; All: every function (a size and compile time experiment); Off.
+diff --git a/src/difftest.cpp b/src/difftest.cpp
+index 8f889f7..0f2c2e8 100644
+--- a/src/difftest.cpp
++++ b/src/difftest.cpp
+@@ -234,6 +234,9 @@ void workerSignal(int sig, siginfo_t* si, void*) {
+ }
+ 
+ void installSeccomp() {
++  // Uncharted change: not dumpable, so the expected seccomp kill starts no core-dump handler. RLIMIT_CORE = 0 does not
++  // stop a piped core_pattern (systemd-coredump): thousands of handler processes froze the machine.
++  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+   prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+   struct sock_filter f[] = {
+     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+@@ -428,7 +431,7 @@ int main(int argc, char** argv) {
+         if (mmap((void*)a, a == StackBase ? StackSize : BufSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void*)a) { fprintf(stderr, "mmap failed\n"); _exit(3); }
+       g_shared = (NativeRegs*)mmap(nullptr, sizeof(NativeRegs), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+       LiftOptions lo; lo.gapUnits = true; lo.multiblock = true;
+-      TargetSpec ts; ts.aarch64 = false; ts.opt = 1;
++      TargetSpec ts; ts.aarch64 = false; ts.opt = getenv("BBR_OPT") ? atoi(getenv("BBR_OPT")) : 1; // Uncharted: BBR_OPT selects the level
+       // a fresh JIT every few hundred functions: ORC slows down with thousands of modules
+       std::unique_ptr<Jit> jitp;
+       auto newJit = [&] {
+diff --git a/src/lower_impl.h b/src/lower_impl.h
+index f497269..fa556a5 100644
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -48,6 +48,7 @@ struct ModuleCtx {
+   llvm::Type *I1, *I8, *I16, *I32, *I64, *I128, *Ptr, *V128, *Void;
+   llvm::GlobalVariable* imageBaseVar = nullptr;
+   llvm::GlobalVariable* dirtyVar = nullptr; // bbr_dirty[]
++  llvm::GlobalVariable* dispatchCacheVar = nullptr; // bbr_dispatch_cache[] (Uncharted: inline dispatch cache)
+   llvm::GlobalVariable* hookSlotVar = nullptr; // bbr_hook_slot[]
+   ModuleCtx(llvm::LLVMContext& c, llvm::Module& m, const LowerOptions& o);
+   llvm::FunctionCallee helper(const char* name, llvm::Type* ret, llvm::ArrayRef<llvm::Type*> args);
+@@ -68,6 +69,7 @@ struct Lower {
+ 
+   llvm::Function* F = nullptr;
+   Value* S = nullptr;       // GuestState*
++  llvm::BasicBlock* callBlock = nullptr; // emitExit: the block holding the current guest call
+   Value* ImgBase = nullptr; // i64
+   llvm::BasicBlock* allocaBB = nullptr;
+   llvm::Instruction* allocaPt = nullptr; // allocas are inserted before this
+@@ -120,6 +122,11 @@ struct Lower {
+   Value* sxN(Value* v, unsigned bits);   // sign-extend the low `bits` of i64 (or of a narrower value) to i64
+   Value* toV(Value* i128);               // i128 -> <2 x i64>
+   Value* fromV(Value* v);                // <2 x i64> -> i128
++  // Vector-domain helpers (Uncharted change): partial vectors are built and read with vector ops, never through i128,
++  // so a loop-carried XMM value stays one NEON register instead of an i128 GPR pair.
++  Value* zextToV(Value* x);              // iN (N = 8..128) -> <2 x i64>, the rest zero
++  Value* lowInt(Value* v, unsigned bits); // <2 x i64> -> its low `bits` as an integer
++  Value* dispatchCacheFn(Value* target, llvm::BasicBlock*& miss); // inline dispatch cache: fn on a hit (insert point there)
+   Value* reloc(uint64_t liftAddr);       // image-relative addressing: ImgBase + (addr - liftBase)
+   Value* A(W w);                         // operand value
+   bool K(W w, uint64_t& k);              // operand is an InlineConstant
+diff --git a/src/lower_llvm.cpp b/src/lower_llvm.cpp
+index e96b1d3..0b3e4c7 100644
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -2,6 +2,8 @@
+ // FEX IR -> LLVM IR: unit setup, blocks, flags, exits (docs/RECOMP_ABI.md). Scalar/memory/atomic ops are in
+ // lower_ops.cpp, vector and FP ops in lower_vector.cpp.
+ #include "lower_impl.h"
++#include <llvm/Analysis/ValueTracking.h>
++#include <llvm/IR/MDBuilder.h>
+ 
+ #include <llvm/IR/MDBuilder.h>
+ #include <llvm/IR/Verifier.h>
+@@ -83,6 +85,18 @@ Value* Lower::sxN(Value* v, unsigned bits) {
+ }
+ Value* Lower::toV(Value* i128) { return B.CreateBitCast(i128, V128); }
+ Value* Lower::fromV(Value* v) { return B.CreateBitCast(v, I128); }
++Value* Lower::zextToV(Value* x) {
++  const unsigned bits = x->getType()->getPrimitiveSizeInBits().getFixedValue();
++  if (bits == 128) return B.CreateBitCast(x, V128);
++  if (bits < 8 || 128 % bits) return toV(B.CreateZExt(x, I128));
++  auto* vt = FixedVectorType::get(x->getType(), 128 / bits);
++  return B.CreateBitCast(B.CreateInsertElement(ConstantAggregateZero::get(vt), x, (uint64_t)0), V128);
++}
++Value* Lower::lowInt(Value* v, unsigned bits) {
++  if (bits == 128) return fromV(v);
++  if (bits < 8 || 128 % bits) return B.CreateTrunc(fromV(v), iN(bits));
++  return B.CreateExtractElement(B.CreateBitCast(v, FixedVectorType::get(iN(bits), 128 / bits)), (uint64_t)0);
++}
+ 
+ // Image-relative address: the IR holds liftBase + vaddr; the .so adds the runtime image base.
+ Value* Lower::reloc(uint64_t a) {
+@@ -528,6 +542,36 @@ void Lower::emitBreak(const IR::IROp_Break* op) {
+   B.CreateRetVoid();
+ }
+ 
++// Uncharted change: an inline lookup in the runtime's dispatch cache (FEX's JIT does the same), so a guest indirect call or jump
++// that hits goes straight to the unit instead of through bbr_dispatch's lookup and a second call. Runtime contract
++// (docs/RECOMP_ABI.md, "Dispatch cache"): `bbr_dispatch_cache` is BBR_DISPATCH_CACHE_SIZE entries {uint64_t target; void
++// (*fn)(GuestState*)}, 16-byte aligned; an entry is written once (fn first, then target with release) and never changed, so
++// a reader that sees a target (acquire) sees its fn. A dirty unit stays correct through its own entry test.
++static constexpr uint64_t kDispatchCacheSize = 4096;
++Value* Lower::dispatchCacheFn(Value* target, BasicBlock*& miss) {
++  auto* entryTy = StructType::get(C, {I64, Ptr});
++  if (!m.dispatchCacheVar) {
++    m.dispatchCacheVar = m.M.getGlobalVariable("bbr_dispatch_cache");
++    if (!m.dispatchCacheVar) {
++      auto* gv = new GlobalVariable(m.M, ArrayType::get(entryTy, kDispatchCacheSize), false, GlobalValue::ExternalLinkage, nullptr,
++                                    "bbr_dispatch_cache");
++      gv->setDSOLocal(true);
++      gv->setAlignment(Align(16));
++      m.dispatchCacheVar = gv;
++    }
++  }
++  Value* h = B.CreateAnd(B.CreateXor(B.CreateLShr(target, 4), B.CreateLShr(target, 16)), c64(kDispatchCacheSize - 1));
++  Value* e = B.CreateInBoundsGEP(ArrayType::get(entryTy, kDispatchCacheSize), m.dispatchCacheVar, {c64(0), h});
++  auto* t = B.CreateAlignedLoad(I64, B.CreateStructGEP(entryTy, e, 0), Align(16));
++  t->setAtomic(AtomicOrdering::Acquire);
++  auto* hit = newBB("dchit");
++  miss = newBB("dcmiss");
++  auto* br = B.CreateCondBr(B.CreateICmpEQ(t, target), hit, miss);
++  br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(2000, 1));
++  B.SetInsertPoint(hit);
++  return B.CreateAlignedLoad(Ptr, B.CreateStructGEP(entryTy, e, 1), Align(8));
++}
++
+ void Lower::emitExit(Ref node, const IR::IROp_ExitFunction* op) {
+   const auto hint = op->Hint;
+   uint64_t a = 0;
+@@ -547,13 +591,26 @@ void Lower::emitExit(Ref node, const IR::IROp_ExitFunction* op) {
+     Value* retAddr = A(op->CallReturnAddress);
+     ++res->callExits;
+     spill(m.O.storeFlagsAtCalls);
++    callBlock = B.GetInsertBlock();
+     if (direct) {
+       ++res->directCalls;
+       B.CreateCall(m.unitFn(vaddr), {S});
+     } else {
+       ++res->dispatchCalls;
+       B.CreateAlignedStore(target, gep(ripOff), Align(8));
+-      B.CreateCall(m.helper("bbr_dispatch", m.Void, {Ptr, I64}), {S, target});
++      if (m.O.dispatchCache) {
++        BasicBlock* miss;
++        Value* fn = dispatchCacheFn(target, miss);
++        auto* join = newBB("dcjoin");
++        B.CreateCall(FunctionType::get(m.Void, {Ptr}, false), fn, {S});
++        B.CreateBr(join);
++        B.SetInsertPoint(miss);
++        B.CreateCall(m.helper("bbr_dispatch", m.Void, {Ptr, I64}), {S, target});
++        B.CreateBr(join);
++        B.SetInsertPoint(join);
++      } else {
++        B.CreateCall(m.helper("bbr_dispatch", m.Void, {Ptr, I64}), {S, target});
++      }
+     }
+     // The callee returns to the pushed address (rip == retaddr) or somewhere else (longjmp, exception). Somewhere else: the
+     // state is all in `s`; bbr_unwound runs the unit at rip if there is one (a setjmp return site, a landing pad) from this
+@@ -564,20 +621,51 @@ void Lower::emitExit(Ref node, const IR::IROp_ExitFunction* op) {
+       c->setTailCallKind(CallInst::TCK_MustTail);
+       B.CreateRetVoid();
+     };
+-    Value* rip = B.CreateAlignedLoad(I64, gep(ripOff), Align(8));
+-    if (!op->CallReturnBlock.IsInvalid()) {
+-      auto* ok = newBB("retok");
+-      auto* other = newBB("retother");
+-      B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other);
+-      B.SetInsertPoint(other);
+-      unwound();
+-      B.SetInsertPoint(ok);
+-      fill();
++    auto afterCall = [&] {
++      Value* rip = B.CreateAlignedLoad(I64, gep(ripOff), Align(8));
++      if (!op->CallReturnBlock.IsInvalid()) {
++        auto* ok = newBB("retok");
++        auto* other = newBB("retother");
++        B.CreateCondBr(B.CreateICmpEQ(rip, retAddr), ok, other);
++        B.SetInsertPoint(other);
++        unwound();
++        B.SetInsertPoint(ok);
++        fill();
++        B.CreateBr(bbOf[op->CallReturnBlock.ID().Value]);
++      } else {
++        unwound();
++      }
++    };
++    if (!direct || !m.O.callerDirtyCheck || !m.O.dirtyCheck || !m.O.unitIndex || m.O.unitIndex(vaddr) < 0) {
++      afterCall();
+       fd = FlagDesc{};
+-      B.CreateBr(bbOf[op->CallReturnBlock.ID().Value]);
+-    } else {
+-      unwound();
++      return;
++    }
++    // Uncharted change: the callee's dirty flag is also tested here, and each outcome gets its own copy of the return check
++    // and the register reload. On the clean path the (inlinable) callee's own test of the same byte then folds away (the byte
++    // has its own alias tag, so state and guest stores in between do not hide it), and nothing joins the inlined body's values
++    // with a path that went through an opaque call: the reload after the call forwards from the callee's stores.
++    afterCall(); // the clean path (the call above)
++    // The dirty path: emitted in a fresh block that the branch below targets; the clean call is moved after the test.
++    {
++      CallInst* cleanCall = nullptr;
++      // the call instruction emitted above is the last call to the callee in this block before the rip load
++      for (auto it = callBlock->rbegin(); it != callBlock->rend(); ++it)
++        if (auto* ci = dyn_cast<CallInst>(&*it)) { cleanCall = ci; break; }
++      auto* cleanBB = callBlock->splitBasicBlock(cleanCall, "callclean");
++      auto* dirtyBB = BasicBlock::Create(C, "calldirty", F);
++      callBlock->getTerminator()->eraseFromParent();
++      B.SetInsertPoint(callBlock);
++      Value* p = B.CreateConstInBoundsGEP1_64(I8, m.dirtyVar, (uint64_t)m.O.unitIndex(vaddr));
++      Value* d = B.CreateLoad(I8, p);
++      auto* br = B.CreateCondBr(B.CreateICmpNE(d, ConstantInt::get(I8, 0)), dirtyBB, cleanBB);
++      br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1, 2000));
++      B.SetInsertPoint(dirtyBB);
++      auto* slow = B.CreateCall(m.unitFn(vaddr), {S});
++      slow->addFnAttr(Attribute::NoInline);
++      afterCall();
+     }
++    fd = FlagDesc{};
+     return;
+   }
+   // An indirect jump whose jump table the lifter resolved: a switch on the image offset over the unit's blocks.
+@@ -603,6 +691,14 @@ void Lower::emitExit(Ref node, const IR::IROp_ExitFunction* op) {
+   } else {
+     ++res->dispatchCalls;
+     B.CreateAlignedStore(target, gep(ripOff), Align(8));
++    if (m.O.dispatchCache) {
++      BasicBlock* miss;
++      Value* fn = dispatchCacheFn(target, miss);
++      auto* hc = B.CreateCall(FunctionType::get(m.Void, {Ptr}, false), fn, {S});
++      hc->setTailCallKind(CallInst::TCK_MustTail);
++      B.CreateRetVoid();
++      B.SetInsertPoint(miss);
++    }
+     auto* c = B.CreateCall(m.helper("bbr_dispatch_tail", m.Void, {Ptr}), {S});
+     c->setTailCallKind(CallInst::TCK_MustTail);
+   }
+@@ -994,10 +1090,40 @@ struct UnitLowerer::Impl {
+ UnitLowerer::UnitLowerer(LLVMContext& ctx, Module& mod, const LowerOptions& opt) : impl_(new Impl(ctx, mod, opt)) {}
+ UnitLowerer::~UnitLowerer() = default;
+ 
++// Uncharted change: type-based alias tags. Every access through the GuestState argument is "state", every access through an
++// inttoptr address is "guest" memory; the two never overlap (the state is host memory the guest cannot address). Without the
++// tags the state pointer escapes (it is passed to every call), so LLVM must assume a guest store may change the state and keeps
++// reloading registers; with them, once small units are inlined (-O3), registers stay in host registers across guest calls.
++static void tagAliasClasses(Function& f, Value* state, Value* dirty) {
++  MDBuilder mdb(f.getContext());
++  MDNode* root = mdb.createTBAARoot("bbr");
++  MDNode* stateTy = mdb.createTBAAScalarTypeNode("bbr state", root);
++  MDNode* guestTy = mdb.createTBAAScalarTypeNode("bbr guest", root);
++  MDNode* stateTag = mdb.createTBAAStructTagNode(stateTy, stateTy, 0);
++  MDNode* guestTag = mdb.createTBAAStructTagNode(guestTy, guestTy, 0);
++  MDNode* dirtyTy = mdb.createTBAAScalarTypeNode("bbr dirty", root);
++  MDNode* dirtyTag = mdb.createTBAAStructTagNode(dirtyTy, dirtyTy, 0);
++  for (auto& bb : f)
++    for (auto& in : bb) {
++      Value* ptr = nullptr;
++      if (auto* ld = dyn_cast<LoadInst>(&in)) ptr = ld->getPointerOperand();
++      else if (auto* st = dyn_cast<StoreInst>(&in)) ptr = st->getPointerOperand();
++      else if (auto* rmw = dyn_cast<AtomicRMWInst>(&in)) ptr = rmw->getPointerOperand();
++      else if (auto* cx = dyn_cast<AtomicCmpXchgInst>(&in)) ptr = cx->getPointerOperand();
++      if (!ptr) continue;
++      const Value* base = getUnderlyingObject(ptr, 0);
++      if (base == state) in.setMetadata(LLVMContext::MD_tbaa, stateTag);
++      else if (dirty && base == dirty) in.setMetadata(LLVMContext::MD_tbaa, dirtyTag);
++      else if (isa<IntToPtrInst>(base) || (isa<ConstantExpr>(base) && cast<ConstantExpr>(base)->getOpcode() == Instruction::IntToPtr))
++        in.setMetadata(LLVMContext::MD_tbaa, guestTag);
++    }
++}
++
+ void UnitLowerer::lower(uint64_t entry, const void* irView, LowerResult* res, const UnitMeta* meta) {
+   const auto& ir = *static_cast<const IR::IRListView*>(irView);
+   Lower l(impl_->m, ir, res, entry, meta);
+   l.run();
++  if (impl_->m.O.aliasTags) tagAliasClasses(*l.F, l.S, impl_->m.dirtyVar);
+ }
+ 
+ void UnitLowerer::reconfigure(const std::string& defPrefix, std::function<std::string(uint64_t)> callName) {
+diff --git a/src/lower_llvm.h b/src/lower_llvm.h
+index 8e6ed51..4535829 100644
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -29,6 +29,9 @@ struct LowerOptions {
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
+   bool vectorTso = false;
++  bool callerDirtyCheck = true; // Uncharted: direct calls test the callee's dirty byte too (emitExit)
++  bool dispatchCache = false;    // Uncharted: indirect calls/jumps look up bbr_dispatch_cache inline first (dispatchCacheFn)
++  bool aliasTags = true;         // Uncharted: TBAA tags separate GuestState accesses from guest memory (tagAliasClasses)
+   bool atomicMemcpySet = false;
+   bool aarch64 = true;         // target: picks the few target-specific bits (yield hint)
+   bool storeFlagsAtCalls = false; // also store NZCV before calls and returns (x86 flags are dead there; tail jumps always store)
+diff --git a/src/lower_ops.cpp b/src/lower_ops.cpp
+index 56b7590..93f3df6 100644
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -53,25 +53,25 @@ Value* Lower::loadVal(Value* addr, unsigned bytes, bool fpr) {
+   auto ld = [&](Type* t) { auto* l = B.CreateAlignedLoad(t, p, Align(1)); l->setVolatile(vol); return l; };
+   if (!fpr) return zx(ld(iN(bytes * 8)));
+   if (bytes == 16) return ld(V128);
+-  return toV(B.CreateZExt(ld(iN(bytes * 8)), I128));
++  return zextToV(ld(iN(bytes * 8)));
+ }
+ void Lower::storeVal(Value* addr, Value* v, unsigned bytes, bool fpr) {
+   Value* p = B.CreateIntToPtr(addr, Ptr);
+   if (!fpr) B.CreateAlignedStore(tr(v, bytes * 8), p, Align(1));
+   else if (bytes == 16) B.CreateAlignedStore(v, p, Align(1));
+-  else B.CreateAlignedStore(B.CreateTrunc(fromV(v), iN(bytes * 8)), p, Align(1));
++  else B.CreateAlignedStore(lowInt(v, bytes * 8), p, Align(1));
+ }
+ Value* Lower::ctxLoad(uint64_t off, unsigned bytes, bool fpr, Value* base) {
+   Value* p = base ? B.CreateGEP(I8, base, {c64(off)}) : gep(off);
+   if (!fpr) return zx(B.CreateAlignedLoad(iN(bytes * 8), p, Align(1)));
+   if (bytes == 16) return B.CreateAlignedLoad(V128, p, Align(1));
+-  return toV(B.CreateZExt(B.CreateAlignedLoad(iN(bytes * 8), p, Align(1)), I128));
++  return zextToV(B.CreateAlignedLoad(iN(bytes * 8), p, Align(1)));
+ }
+ void Lower::ctxStore(uint64_t off, Value* v, unsigned bytes, bool fpr, Value* base) {
+   Value* p = base ? B.CreateGEP(I8, base, {c64(off)}) : gep(off);
+   if (!fpr) B.CreateAlignedStore(tr(v, bytes * 8), p, Align(1));
+   else if (bytes == 16) B.CreateAlignedStore(v, p, Align(1));
+-  else B.CreateAlignedStore(B.CreateTrunc(fromV(v), iN(bytes * 8)), p, Align(1));
++  else B.CreateAlignedStore(lowInt(v, bytes * 8), p, Align(1));
+ }
+ 
+ // LoadMem/StoreMem address: Addr + (Offset: none | inline constant, added as is | register, extended and scaled).
+@@ -815,7 +815,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+       auto* load = B.CreateAlignedLoad(type, ptr, Align(1));
+       load->setVolatile(true);
+       if (m.O.vectorTso) B.CreateFence(AtomicOrdering::Acquire);
+-      def(node, size == 16 ? static_cast<Value*>(load) : toV(B.CreateZExt(load, I128)));
++      def(node, size == 16 ? static_cast<Value*>(load) : zextToV(load));
+       return true;
+     }
+     if (size == 16) return false;
+@@ -857,7 +857,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+     Value* value = A(o->Value);
+     if (o->Class == RegClass::FPR) {
+       if (m.O.vectorTso) B.CreateFence(AtomicOrdering::Release);
+-      if (size != 16) value = B.CreateTrunc(fromV(value), iN(size * 8));
++      if (size != 16) value = lowInt(value, size * 8);
+       auto* store = B.CreateAlignedStore(value, ptr, Align(1));
+       store->setVolatile(true);
+       return true;
+diff --git a/src/lower_vector.cpp b/src/lower_vector.cpp
+index 463c77d..2e83e65 100644
+--- a/src/lower_vector.cpp
++++ b/src/lower_vector.cpp
+@@ -96,14 +96,30 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+   auto FT = [&](unsigned bytes) -> Type* { return bytes == 2 ? Type::getHalfTy(C) : bytes == 4 ? Type::getFloatTy(C) : Type::getDoubleTy(C); };
+   auto VT = [&](Type* el, unsigned cnt) { return FixedVectorType::get(el, cnt); };
+   // V128 -> its low `bytes` as an integer
+-  auto lowBits = [&](Value* v, unsigned bytes) -> Value* { Value* i = fromV(v); return bytes >= 16 ? i : B.CreateTrunc(i, I(bytes)); };
+-  auto lanesI = [&](Value* v, unsigned bytes, unsigned eb) { return B.CreateBitCast(lowBits(v, bytes), VT(I(eb), bytes / eb)); };
+-  auto lanesF = [&](Value* v, unsigned bytes, unsigned eb) { return B.CreateBitCast(lowBits(v, bytes), VT(FT(eb), bytes / eb)); };
++  // the low `bytes` of a V128 as `bytes / eb` lanes of `el`: a bitcast, then (bytes < 16) a shuffle that keeps the low lanes
++  auto lanesOf = [&](Value* v, unsigned bytes, unsigned eb, Type* el) -> Value* {
++    Value* all = B.CreateBitCast(v, VT(el, 16 / eb));
++    if (bytes >= 16) return all;
++    SmallVector<int, 16> mask;
++    for (unsigned i = 0; i < bytes / eb; ++i) mask.push_back(i);
++    return B.CreateShuffleVector(all, mask);
++  };
++  auto lanesI = [&](Value* v, unsigned bytes, unsigned eb) { return lanesOf(v, bytes, eb, I(eb)); };
++  auto lanesF = [&](Value* v, unsigned bytes, unsigned eb) { return lanesOf(v, bytes, eb, FT(eb)); };
+   // a vector (or scalar) of at most 128 bits -> V128, zero-extended
+   auto wide = [&](Value* small) -> Value* {
+     const unsigned bits = small->getType()->getPrimitiveSizeInBits().getFixedValue();
+-    Value* i = B.CreateBitCast(small, iN(bits));
+-    return toV(bits >= 128 ? i : B.CreateZExt(i, I128));
++    if (bits >= 128) return B.CreateBitCast(small, V128);
++    if (auto* vt = dyn_cast<FixedVectorType>(small->getType())) {
++      // a short vector: widen with zero lanes (a shuffle), no integer round trip
++      const unsigned n = vt->getNumElements(), eb = bits / n, total = 128 / eb;
++      if (eb >= 8 && 128 % eb == 0) {
++        SmallVector<int, 16> mask;
++        for (unsigned i = 0; i < total; ++i) mask.push_back(i < n ? (int)i : (int)n);
++        return B.CreateBitCast(B.CreateShuffleVector(small, ConstantAggregateZero::get(vt), mask), V128);
++      }
++    }
++    return zextToV(B.CreateBitCast(small, iN(bits)));
+   };
+   auto zeroV = [&]() -> Value* { return ConstantAggregateZero::get(V128); };
+   auto ret = [&](Value* small) { def(node, wide(small)); return true; };
+@@ -180,12 +196,12 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+   }
+   case OP_VMOV: {
+     Value* v = A(op->C<IROp_VMov>()->Source);
+-    def(node, size >= 16 ? v : wide(B.CreateTrunc(fromV(v), I(size))));
++    def(node, size >= 16 ? v : wide(lowInt(v, size * 8)));
+     return true;
+   }
+   case OP_VCASTFROMGPR: {
+     Value* g = A(op->C<IROp_VCastFromGPR>()->Src);
+-    def(node, toV(B.CreateZExt(tr(g, e * 8), I128)));
++    def(node, zextToV(tr(g, e * 8)));
+     return true;
+   }
+   case OP_VLOADTWOGPRS: {
+@@ -447,7 +463,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+       }
+     }
+     Value* rv = B.CreateBitCast(r, V128);
+-    def(node, size < 16 ? wide(B.CreateTrunc(fromV(rv), I(size))) : rv);
++    def(node, size < 16 ? wide(lowInt(rv, size * 8)) : rv);
+     return true;
+   }
+ 
+@@ -456,7 +472,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     const bool sg = op->Op == OP_VSXTL || op->Op == OP_VSXTL2, hi = op->Op == OP_VSXTL2 || op->Op == OP_VUXTL2;
+     Value* v = A(op->Op == OP_VSXTL ? op->C<IROp_VSXTL>()->Vector : op->Op == OP_VUXTL ? op->C<IROp_VUXTL>()->Vector : op->Op == OP_VSXTL2 ? op->C<IROp_VSXTL2>()->Vector : op->C<IROp_VUXTL2>()->Vector);
+     const unsigned se = e / 2, ln = 8 / se; // source lanes: one 64-bit half
+-    Value* h = B.CreateTrunc(hi ? B.CreateLShr(fromV(v), cN(128, 64)) : fromV(v), I(8));
++    Value* h = B.CreateExtractElement(v, (uint64_t)(hi ? 1 : 0));
+     Value* x = B.CreateBitCast(h, VT(I(se), ln));
+     return ret(sg ? B.CreateSExt(x, VT(I(e), ln)) : B.CreateZExt(x, VT(I(e), ln)));
+   }
+@@ -465,7 +481,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     Value* v = A(hi ? op->C<IROp_VSSHLL2>()->Vector : op->C<IROp_VSSHLL>()->Vector);
+     const unsigned bs = hi ? op->C<IROp_VSSHLL2>()->BitShift : op->C<IROp_VSSHLL>()->BitShift;
+     const unsigned se = e / 2, ln = 8 / se;
+-    Value* h = B.CreateTrunc(hi ? B.CreateLShr(fromV(v), cN(128, 64)) : fromV(v), I(8));
++    Value* h = B.CreateExtractElement(v, (uint64_t)(hi ? 1 : 0));
+     Value* x = B.CreateSExt(B.CreateBitCast(h, VT(I(se), ln)), VT(I(e), ln));
+     return ret(B.CreateShl(x, ConstantInt::get(x->getType(), bs)));
+   }
+@@ -475,7 +491,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     W w2 = op->Op == OP_VUMULL ? op->C<IROp_VUMull>()->Vector2 : op->Op == OP_VSMULL ? op->C<IROp_VSMull>()->Vector2 : op->Op == OP_VUMULL2 ? op->C<IROp_VUMull2>()->Vector2 : op->C<IROp_VSMull2>()->Vector2;
+     const unsigned se = e / 2, ln = 8 / se;
+     auto half = [&](Value* v) {
+-      Value* h = B.CreateTrunc(hi ? B.CreateLShr(fromV(v), cN(128, 64)) : fromV(v), I(8));
++      Value* h = B.CreateExtractElement(v, (uint64_t)(hi ? 1 : 0));
+       Value* x = B.CreateBitCast(h, VT(I(se), ln));
+       return sg ? B.CreateSExt(x, VT(I(e), ln)) : B.CreateZExt(x, VT(I(e), ln));
+     };
+@@ -494,7 +510,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     W w1 = hi ? op->C<IROp_VUABDL2>()->Vector1 : op->C<IROp_VUABDL>()->Vector1, w2 = hi ? op->C<IROp_VUABDL2>()->Vector2 : op->C<IROp_VUABDL>()->Vector2;
+     const unsigned se = e / 2, ln = 8 / se;
+     auto half = [&](Value* v) {
+-      Value* h = B.CreateTrunc(hi ? B.CreateLShr(fromV(v), cN(128, 64)) : fromV(v), I(8));
++      Value* h = B.CreateExtractElement(v, (uint64_t)(hi ? 1 : 0));
+       return B.CreateZExt(B.CreateBitCast(h, VT(I(se), ln)), VT(I(e), ln));
+     };
+     Value *a = half(A(w1)), *b = half(A(w2));
+@@ -522,7 +538,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+       return B.CreateBitCast(B.CreateTrunc(x, VT(I(e), ln)), I64);
+     };
+     if (!hi) return ret(nar(lo));
+-    Value* first = op->Op == OP_VUSHRNI2 ? B.CreateTrunc(fromV(lo), I64) : nar(lo); // NI2 keeps Lower's low half as it is
++    Value* first = op->Op == OP_VUSHRNI2 ? B.CreateExtractElement(lo, (uint64_t)0) : nar(lo); // NI2 keeps Lower's low half as it is
+     def(node, B.CreateInsertElement(B.CreateInsertElement(zeroV(), first, (uint64_t)0), nar(hi), (uint64_t)1));
+     return true;
+   }
+@@ -549,10 +565,10 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     };
+     if (!two && !pair) return ret(sat(lo));
+     if (pair && size == 8) { // zip1 of the 64-bit halves, then narrow: the result is 64 bits
+-      Value* z = B.CreateInsertElement(B.CreateInsertElement(zeroV(), B.CreateTrunc(fromV(lo), I64), (uint64_t)0), B.CreateTrunc(fromV(hi), I64), (uint64_t)1);
++      Value* z = B.CreateInsertElement(B.CreateInsertElement(zeroV(), B.CreateExtractElement(lo, (uint64_t)0), (uint64_t)0), B.CreateExtractElement(hi, (uint64_t)0), (uint64_t)1);
+       return ret(sat(z));
+     }
+-    Value* first = two ? B.CreateTrunc(fromV(lo), I64) : sat(lo);
++    Value* first = two ? B.CreateExtractElement(lo, (uint64_t)0) : sat(lo);
+     def(node, B.CreateInsertElement(B.CreateInsertElement(zeroV(), first, (uint64_t)0), sat(hi), (uint64_t)1));
+     return true;
+   }
+@@ -764,14 +780,14 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+   case OP_VFCVTL2: { // the high half widened
+     auto* o = op->C<IROp_VFCVTL2>();
+     const unsigned se = e / 2, ln = 8 / se;
+-    Value* h = B.CreateTrunc(B.CreateLShr(fromV(A(o->Vector)), cN(128, 64)), I(8));
++    Value* h = B.CreateExtractElement(A(o->Vector), (uint64_t)1);
+     return ret(B.CreateFPExt(B.CreateBitCast(h, VT(FT(se), ln)), VT(FT(e), ln)));
+   }
+   case OP_VFCVTN2: { // Lower's low half, then the narrowed Upper
+     auto* o = op->C<IROp_VFCVTN2>();
+     const unsigned se = e * 2, ln = 16 / se;
+     Value* x = B.CreateFPTrunc(lanesF(A(o->VectorUpper), 16, se), VT(FT(e), ln));
+-    Value* l64 = B.CreateTrunc(fromV(A(o->VectorLower)), I64);
++    Value* l64 = B.CreateExtractElement(A(o->VectorLower), (uint64_t)0);
+     def(node, B.CreateInsertElement(B.CreateInsertElement(zeroV(), l64, (uint64_t)0), B.CreateBitCast(x, I64), (uint64_t)1));
+     return true;
+   }
+@@ -788,7 +804,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     auto* o = op->C<IROp_Float_FromGPR_S>();
+     const unsigned se = static_cast<unsigned>(o->SrcElementSize);
+     Value* x = B.CreateSIToFP(tr(A(o->Src), se * 8), FT(e));
+-    def(node, toV(B.CreateZExt(fromFp(x, e), I128)));
++    def(node, zextToV(fromFp(x, e)));
+     return true;
+   }
+   case OP_FLOAT_FTOF: {
+@@ -796,7 +812,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     const unsigned se = static_cast<unsigned>(o->SrcElementSize);
+     Value* x = toFp(lane0(A(o->Scalar), se), se);
+     Value* r = e > se ? B.CreateFPExt(x, FT(e)) : B.CreateFPTrunc(x, FT(e));
+-    def(node, toV(B.CreateZExt(fromFp(r, e), I128)));
++    def(node, zextToV(fromFp(r, e)));
+     return true;
+   }
+   case OP_NZCVSELECTV: {
+@@ -805,7 +821,7 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     const unsigned eb = isz == 4 ? 4 : 8;
+     Value* c = cond(o->Cond);
+     Value *t = lane0(A(o->TrueVal), eb), *f = lane0(A(o->FalseVal), eb);
+-    def(node, toV(B.CreateZExt(B.CreateSelect(c, t, f), I128)));
++    def(node, zextToV(B.CreateSelect(c, t, f)));
+     return true;
+   }
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+index 553fc18..eb318ca 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -229,6 +229,7 @@ static int recompRun(int argc, char** argv) {
+     else if (is("-O0")) cc.target.opt = 0;
+     else if (is("-O1")) cc.target.opt = 1;
+     else if (is("-O2")) cc.target.opt = 2;
++    else if (is("-O3")) cc.target.opt = 3;
+     else if (is("--shards")) { cc.shards = std::max(1, atoi(arg())); shardsSet = true; }
+     else if (is("--granular")) { std::string g = arg(); if (g == "off") cc.granular = CompileOptions::Granular::Off; else if (g == "jumps") cc.granular = CompileOptions::Granular::Jumps; else if (g == "all") cc.granular = CompileOptions::Granular::All; else usageExit(); }
+     else if (is("--granular-funcs")) cc.granularList = arg();
+@@ -251,6 +252,7 @@ static int recompRun(int argc, char** argv) {
+     else if (is("--flags-at-calls")) cc.storeFlagsAtCalls = true;
+     else if (is("--resume-entries")) cc.resumeEntries = true;
+     else if (is("--no-dirty-check")) cc.dirtyCheck = false;
++    else if (is("--dispatch-cache")) cc.dispatchCache = true;
+     else if (is("--no-callee-saved")) cc.calleeSaved = false;
+     else if (is("--variants")) cc.variantPaths.push_back(arg());
+     else if (is("--variant-report")) cc.variantReport = true;

@@ -1,5 +1,6 @@
 /* Minimal ABI adapter for the v2 reference objects in this fixture only. */
 #include "kernel_addresses.h"
+#include <stdatomic.h>
 #ifdef AOT_REFERENCE_TSO
 #include <stdatomic.h>
 
@@ -37,9 +38,36 @@ enum {
 };
 #define IMAGE_BASE UINT64_C(0x800000000)
 
+extern uint8_t bbr_dirty[];
+static uint64_t dirty_entries;
+
+/* AOT_DIRTY_UNIT=<hex image offset>: mark that unit dirty (as the runtime does when its code changes) and run it here
+ * instead: the flag is cleared around the call, so the unit's own code stands in for "the new code". Tests the slow paths
+ * of every caller (the call-site dirty test, the unit-entry test) without changing results. */
 void bbr_dirty_entry(uint64_t *state, uint64_t offset)
 {
+    for (uint64_t i = 0; i < bbr_unit_count; ++i) {
+        if (bbr_units[i].offset == offset && bbr_dirty[i]) {
+            ++dirty_entries;
+            bbr_dirty[i] = 0;
+            state[RIP] = offset + bbr_image_base;
+            bbr_units[i].entry(state);
+            bbr_dirty[i] = 1;
+            return;
+        }
+    }
     fprintf(stderr, "Unexpected dirty unit %#" PRIx64 " at %#" PRIx64 "\n", offset, state[RIP]);
+    abort();
+}
+
+static void mark_dirty_from_env(void)
+{
+    const char *unit = getenv("AOT_DIRTY_UNIT");
+    if (!unit) return;
+    const uint64_t offset = strtoull(unit, NULL, 16);
+    for (uint64_t i = 0; i < bbr_unit_count; ++i)
+        if (bbr_units[i].offset == offset) { bbr_dirty[i] = 1; return; }
+    fprintf(stderr, "AOT_DIRTY_UNIT %s: no such unit\n", unit);
     abort();
 }
 
@@ -53,6 +81,18 @@ void bbr_unwound(uint64_t *state)
  * runtime would have, so the indirect benchmark does not time a linear search. */
 static struct { uint64_t target; void (*entry)(uint64_t *); } dispatch_cache[64];
 
+/* The compiler's inline dispatch cache (bb-recomp --dispatch-cache): 4096 entries, each written once, fn before target. */
+struct dispatch_entry { _Atomic uint64_t target; void (*fn)(uint64_t *); };
+_Alignas(16) struct dispatch_entry bbr_dispatch_cache[4096];
+
+static void fill_inline_cache(uint64_t target, void (*fn)(uint64_t *))
+{
+    struct dispatch_entry *e = &bbr_dispatch_cache[((target >> 4) ^ (target >> 16)) & 4095];
+    if (atomic_load_explicit(&e->target, memory_order_relaxed)) return; /* written once */
+    e->fn = fn;
+    atomic_store_explicit(&e->target, target, memory_order_release);
+}
+
 static void (*find_unit(uint64_t target))(uint64_t *)
 {
     const unsigned slot = (unsigned)(target >> 2) & 63;
@@ -61,6 +101,7 @@ static void (*find_unit(uint64_t target))(uint64_t *)
         if (bbr_units[i].offset + bbr_image_base == target) {
             dispatch_cache[slot].target = target;
             dispatch_cache[slot].entry = bbr_units[i].entry;
+            fill_inline_cache(target, bbr_units[i].entry);
             return bbr_units[i].entry;
         }
     }
@@ -82,6 +123,7 @@ static void initialize_reference(void)
 {
     if (bbr_abi_version != 2) abort();
     bbr_image_base = IMAGE_BASE;
+    mark_dirty_from_env();
 }
 
 static uint64_t invoke(uint64_t entry, uint64_t a, uint64_t b, uint64_t c)

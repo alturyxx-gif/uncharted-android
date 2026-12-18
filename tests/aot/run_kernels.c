@@ -178,4 +178,7 @@ int main(int argc, char **argv)
                l_integer, l_flags, l_simd, lv[0], lv[1], l_memory, digest, l_atomic, aw,
                l_direct, l_indirect);
     }
+#ifdef AOT_REFERENCE
+    if (getenv("AOT_DIRTY_UNIT")) fprintf(stderr, "dirty entries: %" PRIu64 "\n", dirty_entries);
+#endif
 }
