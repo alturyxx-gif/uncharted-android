@@ -29,6 +29,8 @@
 #include <immintrin.h>
 #endif
 
+extern "C" uint64_t runtime_fiber_stack_top(uint64_t rsp);
+
 #define BBR_EXPORT extern "C" __attribute__((visibility("default"), used))
 
 namespace {
@@ -193,12 +195,26 @@ void HostCall(GuestState* s, uint64_t target, Thread* t) {
     const uint64_t rsp = s->gregs[RSP];
     uint64_t stack[16] = {};
     {
-        // the words above the return address, up to the top of the thread's guest stack (a call from the top would read past it)
+        // A fiber has its own guest stack, which can be above or below the thread's stack.
+        // Bound the argument reads by the active stack rather than the suspended thread's stack.
         const uint64_t from = rsp + 8;
+        const uint64_t fiber_top = runtime_fiber_stack_top(rsp);
+        const uint64_t top = fiber_top ? fiber_top : t->stack_top;
         uint64_t n = 16;
-        if (t->stack_top && from < t->stack_top) n = std::min<uint64_t>(n, (t->stack_top - from) / 8);
-        else if (t->stack_top) n = 0;
+        if (top && from < top) n = std::min<uint64_t>(n, (top - from) / 8);
+        else if (top) n = 0;
         std::memcpy(stack, reinterpret_cast<const void*>(from), n * 8);
+        static const char* stack_trace = std::getenv("BB_AOT_STACK_TRACE");
+        static thread_local unsigned traced = 0;
+        if (stack_trace && traced < 8 && E.hooks.host_name) {
+            const char* name = E.hooks.host_name(target);
+            if (name && !std::strcmp(name, stack_trace)) {
+                ++traced;
+                std::fprintf(stderr, "AOT stack: %s rsp=%#" PRIx64 " thread_top=%#" PRIx64
+                             " fiber_top=%#" PRIx64 " words=%" PRIu64 " args=%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 "\n",
+                             name, rsp, t->stack_top, fiber_top, n, stack[0], stack[1], stack[2], stack[3]);
+            }
+        }
     }
     static const bool trace = std::getenv("BB_AOT_HOST_TRACE") != nullptr;
     Thread::HostRec* rec = nullptr;

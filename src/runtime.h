@@ -131,6 +131,8 @@ uintptr_t runtime_fiber_resolve(const char *name);
 /* g2-arm64: crash reports: the calling thread's current fiber (name, stack, whether rsp is in it
  * and the stack bottom signature is intact). Returns the length, 0 when not on a fiber. */
 int runtime_fiber_describe(char *out, size_t size, uint64_t rsp);
+/* Upper bound of the currently active fiber's own stack, if rsp belongs to it. */
+uint64_t runtime_fiber_stack_top(uint64_t rsp);
 void runtime_fiber_report(void);
 /* g2-arm64: the stall report: every fiber the game initialized, the suspended ones with the
  * registers and stack they wait with (ARM64 builds; nothing elsewhere). */

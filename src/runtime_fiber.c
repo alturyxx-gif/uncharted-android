@@ -157,6 +157,14 @@ static GuestFiber *current_fiber(void) {
 #endif
 }
 
+uint64_t runtime_fiber_stack_top(uint64_t rsp) {
+    const GuestFiber *f=current_fiber();
+    if (!f || !f->addr_context) return 0;
+    const uint64_t lo=(uint64_t)(uintptr_t)f->addr_context;
+    if (f->size_context>UINT64_MAX-lo || rsp<lo || rsp-lo>=f->size_context) return 0;
+    return lo+f->size_context;
+}
+
 int runtime_fiber_describe(char *out,size_t size,uint64_t rsp) {
     const GuestFiber *f=current_fiber();
     if (!f) return 0;
