@@ -731,8 +731,8 @@ public class Launcher extends Activity {
             if (busy) return;
             new android.app.AlertDialog.Builder(this).setTitle("Clear AOT library")
                 .setItems(new String[] {"Uncharted 1", "Uncharted 2", "Uncharted 3"}, (dialog, which) -> {
-                    String game = "u" + (which + 1);
-                    try { AotLibrary.clear(this, game); refreshAotStatus(); status("Cleared " + game.toUpperCase(Locale.ROOT) + " AOT library"); }
+                    String gameId = "u" + (which + 1);
+                    try { AotLibrary.clear(this, gameId); refreshAotStatus(); status("Cleared " + gameId.toUpperCase(Locale.ROOT) + " AOT library"); }
                     catch (IOException e) { status("AOT clear failed: " + e.getMessage()); }
                 }).setNegativeButton("Cancel", null).show();
         });
