@@ -1,0 +1,211 @@
+diff --git a/src/compile.cpp b/src/compile.cpp
+index 598f9e8..cdfc712 100644
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -704,6 +704,8 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+   lo.imageSize = 0;
+   for (auto& s : img.loads) lo.imageSize = std::max(lo.imageSize, s.vaddr + s.memsz);
+   lo.aarch64 = opt.target.aarch64;
++  lo.vectorTso = liftOpt.tso && !liftOpt.scalarTsoOnly;
++  lo.atomicMemcpySet = lo.vectorTso;
+   lo.storeFlagsAtCalls = opt.storeFlagsAtCalls;
+   lo.calleeSaved = opt.calleeSaved;
+   lo.resumeEntries = opt.resumeEntries;
+@@ -732,7 +734,7 @@ int runCompile(const ElfImage& img, const std::vector<Func>& funcs, const Compil
+     h.str(BBR_COMPILER_VERSION); h.u64(img.base); h.u64(imageHash); h.u64(img.file.size());
+     h.u64(opt.target.aarch64); h.u64(opt.target.opt); h.str(opt.target.cpu); h.str(opt.target.features);
+     h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3); h.u64((uint64_t)opt.granular);
+-    h.u64(liftOpt.multiblock | liftOpt.tso << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
++    h.u64(liftOpt.multiblock | liftOpt.tso << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6 | liftOpt.scalarTsoOnly << 7); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
+diff --git a/src/lifter.cpp b/src/lifter.cpp
+index 44c313e..4a993e1 100644
+--- a/src/lifter.cpp
++++ b/src/lifter.cpp
+@@ -149,8 +149,8 @@ void setConfig(const LiftOptions& o) {
+     Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
+     Config::Set(Config::CONFIG_MULTIBLOCK, o.multiblock ? "1" : "0");
+     Config::Set(Config::CONFIG_TSOENABLED, o.tso ? "1" : "0");
+-    Config::Set(Config::CONFIG_VECTORTSOENABLED, o.tso ? "1" : "0");
+-    Config::Set(Config::CONFIG_MEMCPYSETTSOENABLED, o.tso ? "1" : "0");
++    Config::Set(Config::CONFIG_VECTORTSOENABLED, (o.tso && !o.scalarTsoOnly) ? "1" : "0");
++    Config::Set(Config::CONFIG_MEMCPYSETTSOENABLED, (o.tso && !o.scalarTsoOnly) ? "1" : "0");
+     Config::Set(Config::CONFIG_HALFBARRIERTSOENABLED, "0");
+     Config::Set(Config::CONFIG_X87REDUCEDPRECISION, "1");
+     Config::Set(Config::CONFIG_DISABLETELEMETRY, "1");
+diff --git a/src/lifter.h b/src/lifter.h
+index e240f0e..4c0c971 100644
+--- a/src/lifter.h
++++ b/src/lifter.h
+@@ -16,6 +16,7 @@
+ 
+ struct LiftOptions {
+   bool multiblock = true;     // whole function as one IR unit (the shipped config, Multiblock=1)
++  bool scalarTsoOnly = false;  // match Uncharted's scalar-only TSO configuration
+   bool tso = false;           // TSOEnabled; the game runs with it off (fex-compatible.json)
+   bool gapUnits = true;       // lift code the entry unit does not reach (switch case bodies) as extra units
+   bool switchTables = true;   // resolve jump tables: case targets become blocks of the unit, the jump a `switch`
+diff --git a/src/lower_llvm.h b/src/lower_llvm.h
+index d78ec33..8e6ed51 100644
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -28,6 +28,8 @@ struct LowerOptions {
+   uint64_t imageSize = 0;      // bytes from liftBase that hold the image: a `Constant` inside is a relocatable address
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
++  bool vectorTso = false;
++  bool atomicMemcpySet = false;
+   bool aarch64 = true;         // target: picks the few target-specific bits (yield hint)
+   bool storeFlagsAtCalls = false; // also store NZCV before calls and returns (x86 flags are dead there; tail jumps always store)
+   bool calleeSaved = true;       // after a call, rbx rbp r12-r15 are still what they were (the SysV ABI), so they are not reloaded
+diff --git a/src/lower_ops.cpp b/src/lower_ops.cpp
+index e5a7b1b..56b7590 100644
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -727,6 +727,7 @@ bool Lower::emitExtraOp(Ref node, IR::IROp_Header* op) {
+     return true;
+   }
+   case OP_MEMSET: {
++    if (m.O.atomicMemcpySet) return false; // full-Tso REP stores need a validated atomic loop
+     auto* o = op->C<IROp_MemSet>();
+     const unsigned es = static_cast<unsigned>(o->Size);
+     Value* base = A(o->Addr);
+@@ -799,6 +800,93 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+   using namespace IR;
+   const unsigned size = sz(op);
+   switch (op->Op) {
++  // Scalar TSO operations: use acquire/release atomics at naturally aligned
++  // addresses. Never promise LLVM an alignment the guest might violate.
++  // The runtime must supply explicit unaligned handlers for the other path.
++  case OP_LOADMEMTSO: {
++    auto* o = op->C<IROp_LoadMemTSO>();
++    if (size != 1 && size != 2 && size != 4 && size != 8 && size != 16)
++      return false;
++    Value* addr = memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale);
++    Value* ptr = B.CreateIntToPtr(addr, Ptr);
++    if (o->Class == RegClass::FPR) {
++      // FEX's vector TSO mode uses an ordinary vector load then a half-barrier.
++      Type* type = size == 16 ? V128 : iN(size * 8);
++      auto* load = B.CreateAlignedLoad(type, ptr, Align(1));
++      load->setVolatile(true);
++      if (m.O.vectorTso) B.CreateFence(AtomicOrdering::Acquire);
++      def(node, size == 16 ? static_cast<Value*>(load) : toV(B.CreateZExt(load, I128)));
++      return true;
++    }
++    if (size == 16) return false;
++    auto alignedLoad = [&]() {
++      auto* load = B.CreateAlignedLoad(iN(size * 8), ptr, Align(size));
++      load->setAtomic(AtomicOrdering::Acquire);
++      load->setVolatile(true);
++      return zx(load);
++    };
++    if (size == 1) {
++      def(node, alignedLoad());
++      return true;
++    }
++    auto* aligned = newBB("tso_load_aligned");
++    auto* unaligned = newBB("tso_load_unaligned");
++    auto* done = newBB("tso_load_done");
++    B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(addr, c64(size - 1)), c64(0)),
++                   aligned, unaligned);
++    B.SetInsertPoint(aligned);
++    Value* a = alignedLoad();
++    B.CreateBr(done);
++    B.SetInsertPoint(unaligned);
++    Value* u = B.CreateCall(m.helper("bbr_tso_unaligned_load", I64, {I64, I32}),
++                          {addr, c32(size)});
++    B.CreateBr(done);
++    B.SetInsertPoint(done);
++    auto* value = B.CreatePHI(I64, 2);
++    value->addIncoming(a, aligned);
++    value->addIncoming(u, unaligned);
++    def(node, value);
++    return true;
++  }
++  case OP_STOREMEMTSO: {
++    auto* o = op->C<IROp_StoreMemTSO>();
++    if (size != 1 && size != 2 && size != 4 && size != 8 && size != 16)
++      return false;
++    Value* addr = memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale);
++    Value* ptr = B.CreateIntToPtr(addr, Ptr);
++    Value* value = A(o->Value);
++    if (o->Class == RegClass::FPR) {
++      if (m.O.vectorTso) B.CreateFence(AtomicOrdering::Release);
++      if (size != 16) value = B.CreateTrunc(fromV(value), iN(size * 8));
++      auto* store = B.CreateAlignedStore(value, ptr, Align(1));
++      store->setVolatile(true);
++      return true;
++    }
++    if (size == 16) return false;
++    auto alignedStore = [&]() {
++      auto* store = B.CreateAlignedStore(tr(value, size * 8), ptr, Align(size));
++      store->setAtomic(AtomicOrdering::Release);
++      store->setVolatile(true);
++    };
++    if (size == 1) {
++      alignedStore();
++      return true;
++    }
++    auto* aligned = newBB("tso_store_aligned");
++    auto* unaligned = newBB("tso_store_unaligned");
++    auto* done = newBB("tso_store_done");
++    B.CreateCondBr(B.CreateICmpEQ(B.CreateAnd(addr, c64(size - 1)), c64(0)),
++                   aligned, unaligned);
++    B.SetInsertPoint(aligned);
++    alignedStore();
++    B.CreateBr(done);
++    B.SetInsertPoint(unaligned);
++    B.CreateCall(m.helper("bbr_tso_unaligned_store", m.Void, {I64, I64, I32}),
++                 {addr, value, c32(size)});
++    B.CreateBr(done);
++    B.SetInsertPoint(done);
++    return true;
++  }
+   case OP_LOADMEM: {
+     auto* o = op->C<IROp_LoadMem>();
+     def(node, loadVal(memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale), size, o->Class == RegClass::FPR));
+@@ -877,6 +965,7 @@ bool Lower::emitMemOp(Ref node, IR::IROp_Header* op) {
+     return true;
+   }
+   case OP_MEMCPY: {
++    if (m.O.atomicMemcpySet) return false; // full-Tso REP copies need a validated atomic loop
+     auto* o = op->C<IROp_MemCpy>();
+     const unsigned es = static_cast<unsigned>(o->Size);
+     Value *dst = A(o->Dest), *src = A(o->Src), *n = A(o->Length);
+diff --git a/src/main.cpp b/src/main.cpp
+index f9731ef..553fc18 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -59,7 +59,8 @@ static void usage() {
+ #endif
+         "  --host <profile>     target features: armv8.2 | armv8.4 (default) | armv9\n"
+         "  --no-multiblock      one basic block per unit (FEX default is multiblock; the game ships Multiblock=1)\n"
+-        "  --tso                lift with x86 TSO memory ordering (the game runs with it off)\n"
++        "  --tso                lift with full TSO memory ordering\n"
++        "  --scalar-tso         scalar TSO only (Uncharted FEX default)\n"
+         "  --no-gap-units       do not lift code the entry unit does not reach as extra units\n"
+         "  --no-switch-tables   do not resolve jump tables (indirect jmps go through the dispatcher)\n"
+         "  --no-discovery       skip the search for code without an FDE (data pointers, branch targets outside every function)\n"
+@@ -207,7 +208,8 @@ static int recompRun(int argc, char** argv) {
+     else if (is("--base")) { base = strtoull(arg(), nullptr, 16); baseSet = true; }
+     else if (is("--host")) co.lift.host = arg();
+     else if (is("--no-multiblock")) co.lift.multiblock = false;
+-    else if (is("--tso")) co.lift.tso = true;
++    else if (is("--tso")) { co.lift.tso = true; co.lift.scalarTsoOnly = false; }
++    else if (is("--scalar-tso")) { co.lift.tso = true; co.lift.scalarTsoOnly = true; }
+     else if (is("--no-gap-units")) co.lift.gapUnits = false;
+     else if (is("--no-switch-tables")) co.lift.switchTables = false;
+     else if (is("--no-secondary")) noSecondary = true;
+diff --git a/src/version.h b/src/version.h
+index d543f12..4ef14cf 100644
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "1"
++#define BBR_COMPILER_VERSION "1-uncharted-experimental-tso1"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

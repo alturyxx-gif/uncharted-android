@@ -70,13 +70,19 @@ def build(args):
                 raise ValueError(f'{command[0]} exited {result.returncode}\n{result.stdout}')
             return result.stdout
 
+        if args.inline_intrinsics:
+            sysroot = Path(args.clang).parent.parent / 'sysroot'
+            run([*codegen, f'--sysroot={sysroot}', '-emit-llvm', '-c',
+                 str(RUNTIME / 'ps4rt_intrinsics.c'), '-o', 'intrinsics.bc'])
+
         def compile_chunk(first):
             bitcode = f'chunk{first}.bc'
             obj = f'chunk{first}.o'
             log = run([*lift, '--seg', str(segment_path), '--seg_vaddr', str(lo),
                        '--load_base', str(args.load_base), '--ranges', str(ranges_path),
                        '--image', str(image), '--first', str(first), '--count',
-                       str(args.chunk_size), '--out', bitcode, '--abi_dead_state=false',
+                       str(args.chunk_size), '--out', bitcode,
+                       '--abi_dead_state=' + str(args.abi_dead_state).lower(),
                        '--plain_stack=false'])
             summaries = [line for line in log.splitlines() if line.startswith('chunk first=')]
             if len(summaries) != 1:
@@ -89,6 +95,11 @@ def build(args):
                     or counters.get('traces', 0) < expected
                     or any(counters.get(key) != 0 for key in fatal)):
                 raise ValueError(f'chunk {first} contains failed or unsupported lift results\n{log}')
+            if args.inline_intrinsics:
+                linked = f'chunk{first}.linked.bc'
+                run([args.inline_intrinsics, bitcode, '--internalize', '--only-needed',
+                     'intrinsics.bc', '-o', linked])
+                bitcode = linked
             run([*codegen, '-c', bitcode, '-o', obj])
             return obj, counters
 
@@ -106,6 +117,8 @@ def build(args):
             'format': 'experimental-ps4rt-1',
             'target': TARGET,
             'march': 'armv8-a',
+            'intrinsics_inlining': bool(args.inline_intrinsics),
+            'abi_dead_state': args.abi_dead_state,
             'load_base': args.load_base,
             'image_sha256': sha256(image),
             'ranges_sha256': sha256(ranges_path),
@@ -127,6 +140,11 @@ def main():
     parser.add_argument('--clang', required=True, type=lambda p: str(Path(p).resolve()))
     parser.add_argument('--codegen-clang', type=lambda p: str(Path(p).resolve()),
                         help='Clang compatible with ps4lift bitcode (defaults to --clang)')
+    parser.add_argument('--inline-intrinsics', metavar='LLVM_LINK',
+                        type=lambda p: str(Path(p).resolve()),
+                        help='link runtime intrinsics into each LLVM module before codegen')
+    parser.add_argument('--abi-dead-state', action='store_true',
+                        help='enable experimental SysV ABI dead-store elimination')
     parser.add_argument('--load-base', type=lambda p: int(p, 0), default=0x800000000)
     parser.add_argument('--jobs', type=int, choices=range(1, 9), default=2)
     parser.add_argument('--chunk-size', type=int, default=500)

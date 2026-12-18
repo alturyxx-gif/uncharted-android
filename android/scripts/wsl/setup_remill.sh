@@ -17,8 +17,12 @@ root)
     apt-get install -y -qq "llvm-$LLVM_VERSION-dev" "lld-$LLVM_VERSION" "clang-$LLVM_VERSION"
     ;;
 build)
-    export CC=clang-$LLVM_VERSION CXX=clang++-$LLVM_VERSION
-    LLVM_PREFIX=$(llvm-config-"$LLVM_VERSION" --prefix)
+    export CC=${REMILL_CC:-clang-$LLVM_VERSION} CXX=${REMILL_CXX:-clang++-$LLVM_VERSION}
+    llvm_config=${REMILL_LLVM_CONFIG:-llvm-config-$LLVM_VERSION}
+    llvm_version=$("$llvm_config" --version)
+    [[ ${llvm_version%%.*} == "$LLVM_VERSION" ]] ||
+        { echo "Requested LLVM $LLVM_VERSION, found $llvm_version via $llvm_config" >&2; exit 1; }
+    LLVM_PREFIX=$("$llvm_config" --prefix)
     mkdir -p "$SRC"
     if [[ ! -d $SRC/remill ]]; then
         remill_rev=56918a8c2554088e93389e97d292f4035286506c

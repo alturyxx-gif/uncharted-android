@@ -692,6 +692,12 @@ uint64_t CodeCacheConfigId() {
 
 // $HOME/.cache/fex/ (on Android HOME is the app's files/home)
 std::string CodeCacheDir() {
+  if (const char* override_dir = std::getenv("BB_FEX_CACHE_DIR"); override_dir && *override_dir) {
+    std::string dir = override_dir;
+    mkdir(dir.c_str(), 0755);
+    if (dir.back() != '/') dir += '/';
+    return dir;
+  }
   const char* home = std::getenv("HOME");
   std::string dir = std::string(home && *home ? home : ".") + "/.cache";
   mkdir(dir.c_str(), 0755);

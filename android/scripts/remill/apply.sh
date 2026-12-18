@@ -29,15 +29,16 @@ cp "$HERE"/tests/*.S tests/X86/PS4/
 grep -q 'tests/X86/PS4/PS4.S' tests/X86/Tests.S ||
     sed -i 's|^#include "tests/X86/AVX/VMASKMOV.S"$|&\n#include "tests/X86/PS4/PS4.S"|' tests/X86/Tests.S
 . .venv/bin/activate
-export CC=clang-22 CXX=clang++-22
-cmake --build build > "$HOME/src/remill-build.log" 2>&1 || { grep -E "error|Error" -A3 "$HOME/src/remill-build.log" | head -60; exit 1; }
+LLVM_VERSION=${LLVM_VERSION:-22}
+export CC=${REMILL_CC:-clang-$LLVM_VERSION} CXX=${REMILL_CXX:-clang++-$LLVM_VERSION}
+cmake --build build > build/remill-build.log 2>&1 ||
+    { grep -m 15 -E "error|Error" -A3 build/remill-build.log; exit 1; }
 cmake --install build > /dev/null
 echo "remill rebuilt and installed"
 [[ ${1:-} == --no-tests ]] && exit 0
-cmake --build build --target run-amd64_avx-tests > "$HOME/src/remill-tests-build.log" 2>&1 ||
-    { grep -E "error|Error" -A3 "$HOME/src/remill-tests-build.log" | head -60; exit 1; }
-build/tests/X86/run-amd64_avx-tests > "$HOME/src/remill-tests.log" 2>&1 || true
-grep -E '^\[==========\] [0-9]+ tests|^\[  PASSED  \]|^\[  FAILED  \] [0-9]+ tests' "$HOME/src/remill-tests.log"
-grep -E '^\[  FAILED  \] .*SemanticsMatchNative' "$HOME/src/remill-tests.log" |
-    sed -E 's/.*SemanticsMatchNative\///; s/,.*//' | sort -u | tr '\n' ' '
-echo
+cmake --build build --target run-amd64_avx-tests > build/remill-tests-build.log 2>&1 ||
+    { grep -m 15 -E "error|Error" -A3 build/remill-tests-build.log; exit 1; }
+status=0
+build/tests/X86/run-amd64_avx-tests > build/remill-tests.log 2>&1 || status=$?
+grep -E '^\[==========\] [0-9]+ tests|^\[  PASSED  \]|^\[  FAILED  \] [0-9]+ tests' build/remill-tests.log || true
+exit "$status"
