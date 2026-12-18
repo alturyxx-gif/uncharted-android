@@ -181,3 +181,25 @@ Ran the same 1280x720 opening train checkpoint for 60.022 seconds after loading,
 | AOT stops / missing-code logs | 0 / 0 |
 
 The raw capture, timestamps delimiting the gameplay interval, configuration and log are under the ignored `out/aot-u2/validation/profile120/` directory. These are one checkpoint's PC measurements with the frame cap and diagnostics enabled; Android performance and progression beyond that checkpoint remain unverified.
+
+## U3 PC AOT smoke test and 120 FPS profile (2026-12-18)
+
+Captured a fresh U3 runtime dump with `BB_AOT_DUMP` from the current port at 1280x720. `make_aot_boot.py` restored 74,352 relocations, recorded 72 patched ranges (538 bytes), an 0x8000-byte fixed thunk arena and 48 additional entry points. The compiler used the same O3, resume entries, register calls, dispatch cache, scalar TSO and Oryon settings as U2. It completed all 64 shards in 626.3 seconds, 47,754 functions and 57,506 units, zero lift failures and zero trap units; 211.56 MB library, 201.03 MB text, 4.50 GB peak RSS. Output is saved under ignored `out/aot-u3/`.
+
+Native U3 and strict x86-64 AOT both reached the title screen and the saved Cartagena museum checkpoint at the 60 FPS cap. All 57,506 unit hashes matched the loaded image. Scripted character and camera movement changed the rendered scene. Repeated with a 120 FPS cap and the same detailed profiling and audio diagnostics as U2. The measured interval lasted 60.030 seconds after loading, with scripted character and camera movement. The game was stopped afterward.
+
+| Metric | PC x86-64 AOT |
+|---|---:|
+| Native frame events | 7,001 |
+| Average FPS | 116.63 |
+| 1% low / 0.1% low FPS | 80.36 / 48.55 |
+| P50 / P95 / P99 / P99.9 frame interval (ms) | 8.363 / 9.575 / 10.437 / 15.721 |
+| Longest frame interval (ms) | 28.07 |
+| GPU busy time, mean / P95 (ms) | 3.109 / 3.173 |
+| Process CPU utilization (equivalent logical cores) | 6.14 |
+| Mean RSS / reported peak RSS (MiB) | 3,474 / 3,575 |
+| Dropped profiling records | 0 |
+| AJM jobs / zero-output jobs with nonzero input | 144,767 / 0 |
+| AOT stops / missing-code logs | 0 / 0 |
+
+The raw captures, timestamp boundaries, local configurations, logs and screenshots are retained under `out/aot-u3/validation/`. These results establish strict PC AOT execution of the tested checkpoint, with observed movement and audio decoding. Audio listening, later gameplay progression, the opening fight and ARM64 Android validation remain outstanding. The U2 and U3 scenes differ and the measured results do not establish a speedup over native x86 or FEX.
