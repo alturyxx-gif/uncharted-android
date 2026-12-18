@@ -100,3 +100,39 @@ Findings:
 - **What it would take to win:** keep vectors as LLVM vectors across blocks; a calling convention that passes guest registers in host registers between units (no state-block round trip per call); and only then whole-function optimisation can pay off. Those are changes to the compiler's lowering and ABI, not tuning.
 
 The phone is GPU-bound in the scenes measured so far (FPS follows the GPU clock), so even a faster CPU backend would mostly lower CPU load and heat, not raise FPS directly.
+
+## Reference compiler improvements (patch 0002)
+
+The causes found above were fixed in the reference compiler (`android/scripts/reference_compiler/patches/0002-uncharted-performance.patch`, description in its README): XMM values kept in vector registers, `-O3` with inlining inside a shard, alias tags separating the guest state from guest memory, the callee's dirty test at the call site, a register calling convention between units (`--reg-calls`: arguments, `rsp` and the results in host registers; the state stays complete) and an inline dispatch cache (`--dispatch-cache`).
+
+Phone, prime core, median of 5 rounds, ns per loop iteration (logs `uncharted-work/aot-bench/phone-v6`, `phone-v7`):
+
+| Variant | integer | flags | SIMD | memory | atomic | direct call | indirect call |
+|---|---|---|---|---|---|---|---|
+| FEX, warm cache, TSO | 1.31 | 0.95 | 0.90 | 2.98 | 7.20 | 1.27 | 2.21 |
+| Reference, original (relaxed) | 1.52 | 0.45 | 3.38 | 1.58 | 7.19 | 3.86 | 4.80 |
+| `-O3` (vector fix, inlining, tags, call-site dirty test) | 1.31 | 0.52 | 0.89 | 1.58 | 7.19 | 1.35 | 4.80 |
+| `-O3 --reg-calls --dispatch-cache` | 1.54 | 0.45 | 0.89 | 1.58 | 7.19 | 1.35 | 1.58 |
+
+- The integer loop is the same code in every variant and moves between 1.31 and 1.54 ns from build to build (FEX's figure moves the same way across runs); most likely code alignment. Not investigated.
+- Memory is not a like-for-like comparison: the reference runs without TSO, FEX's no-TSO figure is 1.83.
+- Indirect calls: the hardware counters (`simpleperf stat`, user mode) showed fewer instructions than FEX (480M vs 572M) but 7x the backend stall cycles (143M vs 21M) and no branch misses. The callee loaded `rsp` from the state right after the caller stored it, and the core replayed that load on every call. With `rsp` in the convention the stalls dropped to 2M.
+
+Whole linked U1 image (eboot + libc.prx + libSceFios2.prx, 24,952 functions, 28,554 units), 4 threads:
+
+| | `-O2` | `-O3 --reg-calls --dispatch-cache` |
+|---|---|---|
+| lift failures / trap units | 0 / 0 | 0 / 0 |
+| `.text` | 25.3 MB | 33.1 MB |
+| library | 28.5 MB | 38.2 MB |
+| wall time | 70 s | 136 s |
+| peak RSS | 1.65 GB | 2.38 GB |
+
+Correctness checks, all against the original compiler or the native x86 result:
+
+- FEX ASM test suite through the in-process JIT at O2, O3 and O3 with register calls: 1,754 pass, the same 6 fail as with the original compiler (x87 precision). Null, resume, hook and variant self-tests pass in every mode.
+- Loop and call kernels: every variant matches the native oracle under QEMU and on the phone; with each of the 14 units marked dirty in turn (`AOT_DIRTY_UNIT`) the results stay correct and the dirty entry counts match the original compiler's.
+- Differential tests on every 10th function of U1, U2 and U3 (2,164 / 3,113 / 4,441 functions, 8 random inputs each) at O1, O3 and O3 with register calls: identical results to the original compiler. The 6 mismatches are all in functions using `rcpps`/`rsqrtps`, whose approximations differ between x86 implementations by design. Most functions are skipped because random inputs make them fault; the test covers the rest.
+- `bb-recomp-difftest` workers are now not dumpable: each expected seccomp kill used to start systemd-coredump, and about 30,000 of them froze the PC (it restarted at 18:33 on 2026-12-17).
+
+Still missing for the game: the runtime side (load the library, provide `bbr_lookup_c`, `bbr_dispatch*`, `bbr_unwound`, `bbr_dirty_entry`, fill the dispatch cache, fall back to FEX for missing code), the TSO choice (the port runs FEX with scalar TSO; the reference's TSO mode needs its unaligned handlers validated) and game benchmarks.

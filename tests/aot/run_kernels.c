@@ -69,8 +69,9 @@ static int bench(void)
     // the translated code's own cost per iteration (median of 5 timed calls).
     static uint8_t buffer[64] = {0x23, 0x45};
     uint64_t lanes[2] = {1, 2}, addend[2] = {3, 4};
+    const char *only = getenv("AOT_LOOP_ONLY"); /* time just this loop kernel (for hardware-counter runs) */
 #define LOOP(name, b, c) \
-    do { \
+    if (!only || !strcmp(only, #name)) do { \
         const uint64_t n = 2000000; \
         double best[5]; \
         checksum = CALL(loop_##name, 1000, b, c); \

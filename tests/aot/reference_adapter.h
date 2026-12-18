@@ -81,12 +81,15 @@ void bbr_unwound(uint64_t *state)
  * runtime would have, so the indirect benchmark does not time a linear search. */
 static struct { uint64_t target; void (*entry)(uint64_t *); } dispatch_cache[64];
 
+extern void *const bbr_units_c[] __attribute__((weak));
 /* The compiler's inline dispatch cache (bb-recomp --dispatch-cache): 4096 entries, each written once, fn before target. */
 struct dispatch_entry { _Atomic uint64_t target; void (*fn)(uint64_t *); };
-_Alignas(16) struct dispatch_entry bbr_dispatch_cache[4096];
+/* defined by the compiled code's table object (bb-recomp --dispatch-cache); weak: absent in other builds */
+extern struct dispatch_entry bbr_dispatch_cache[4096] __attribute__((weak));
 
 static void fill_inline_cache(uint64_t target, void (*fn)(uint64_t *))
 {
+    if (!bbr_dispatch_cache) return;
     struct dispatch_entry *e = &bbr_dispatch_cache[((target >> 4) ^ (target >> 16)) & 4095];
     if (atomic_load_explicit(&e->target, memory_order_relaxed)) return; /* written once */
     e->fn = fn;
@@ -101,12 +104,31 @@ static void (*find_unit(uint64_t target))(uint64_t *)
         if (bbr_units[i].offset + bbr_image_base == target) {
             dispatch_cache[slot].target = target;
             dispatch_cache[slot].entry = bbr_units[i].entry;
-            fill_inline_cache(target, bbr_units[i].entry);
+            if (!bbr_units_c) fill_inline_cache(target, bbr_units[i].entry);
             return bbr_units[i].entry;
         }
     }
     fprintf(stderr, "Unresolved fixture unit %#" PRIx64 "\n", target);
     abort();
+}
+
+/* bb-recomp --reg-calls: the register-convention body of a unit (bbr_units_c[i]), or null for a target that has none. */
+static struct { uint64_t target; void *body; } body_cache[64];
+
+void *bbr_lookup_c(uint64_t target)
+{
+    const unsigned slot = (unsigned)(target >> 2) & 63;
+    if (body_cache[slot].target == target) return body_cache[slot].body;
+    if (!bbr_units_c) return NULL;
+    for (uint64_t i = 0; i < bbr_unit_count; ++i) {
+        if (bbr_units[i].offset + bbr_image_base == target) {
+            body_cache[slot].target = target;
+            body_cache[slot].body = bbr_units_c[i];
+            fill_inline_cache(target, (void (*)(uint64_t *))bbr_units_c[i]); /* --reg-calls --dispatch-cache: bodies */
+            return bbr_units_c[i];
+        }
+    }
+    return NULL;
 }
 
 void bbr_dispatch_tail(uint64_t *state)
