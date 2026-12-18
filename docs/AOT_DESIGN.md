@@ -1,0 +1,74 @@
+# Uncharted ARM64 AOT development
+
+## Baseline
+
+Checkout `2cea0523189f9f8a253bd7b8fd064b6af1acca59`. The FSR submodule had local changes before this work. The Android builder pins FEX `f2b679f6028ce1c38875233aecfcf5d3f8ebecec`, Mesa `mesa-26.2.5`, and libadrenotools `8fae8ce254dfc1344527e05301e43f37dea2df80`. The local Android build reused those dependency caches and used NDK `30.0.16248370`, platform 35, and build-tools 36.0.0.
+
+- Linux `bash build.sh` stopped on GCC's format-truncation warning in `src/runtime_trophy.c`. `CC=clang bash build.sh` completed.
+- Android built and the debug signature verified. The alternate package ID was `dev.unchartedandroid.aotdev`. The artifact contains the baseline FEX execution path.
+- The pre-change Python suite reported 161 passed, 19 skipped, 13 failures, and 4 errors. Failures covered Windows path handling, synthetic mods and restart fixtures, and missing launcher translations. All four profiler errors involved the sandbox denying localhost sockets.
+- ADB listed zero devices after the server started. Device startup, FPS, memory, and thermal results are unavailable.
+
+For a fresh Android build, install the prerequisites at the top of the script and use:
+
+```sh
+WORK="$HOME/uncharted-android-work" NDK=/path/to/ndk-r30 SDK=/path/to/sdk \
+  APP_ID=dev.unchartedandroid.aotdev bash android/scripts/build_all.sh
+```
+
+The script defaults to build-tools 35.0.1. Set `BUILD_TOOLS=36.0.0` to reproduce the local SDK choice. Keep the separate package ID when installing alongside the released app. Re-run the regression tests with `python -m pytest -q tests tools/profiler/tests`.
+
+## Execution path and CPU boundary
+
+The Android launcher resolves the base and update overlay, checks its preparation stamp and invokes `prepareGame` for each executable. JNI calls the C preparer. The desktop counterparts are `scripts/prepare.py`, `scripts/link_modules.py`, and `scripts/content_profile.py`. Preparation extracts ELF information, lays out the main executable and game modules, resolves module imports and relocations, applies preparation-time rewrites, and writes `boot-linked.bin` and content metadata. The loader also applies runtime relocations, import thunks and patch recipes. An inventory of the original executable therefore represents earlier bytes than the ones that actually execute.
+
+`src/probe.c` initializes the CPU API, maps the image and reserves nearby thunk space, initializes the Vulkan renderer, finishes patches and registers executable spans with the CPU backend. It invokes the entry point through `guest_call_on_stack` with the guest argument block and a guest-callable exit callback. `runtime.c` and the PS4 library replacements provide native implementations for imports. The renderer uses `gpu/shim` and the shadPS4-derived video core. The signal path consults the CPU first, then the renderer's page-tracking handler, then speculative memory-read recovery. An AOT backend must maintain this ordering and retain guest-PC information for fatal diagnostics.
+
+Android's `main` target links the FEX backend. FEX owns the executable veneers for `guest_host_function`, call marshalling, per-thread CPU state and translated-PC recovery. Threads set guest stack and GS through the existing API and configure floating-point behavior. ARM64 fibers capture and replace the guest context inside a veneer, including resumption before its return. Kernel wait diagnostics query guest stack and register state. The x86-64 backend calls native guest code and uses its native signal path for the instruction workarounds in `cpu_patch.c`. The Android build scripts, package notices, launcher cache controls, diagnostics and benchmark scripts also refer to FEX directly.
+
+### FEX baseline cache
+
+The cache is enabled by default when kernel support and 4 KiB pages allow it. Its identity includes the fixed image base, image size, executable spans and bytes, and a separate CPU/configuration ID. Runtime-varying import and patch slots are excluded from the byte hash, and blocks reading those values as instruction immediates are marked ineligible. Unstable thunk placement prevents cache reuse. A guard file records failed cache use for recovery. The settings include `BB_FEX_CODE_CACHE`, `BB_FEX_CACHE_LOAD`, `BB_FEX_CACHE_GEN` and `BB_JIT_STATS`.
+
+Measure cold-cache and warm-cache FEX separately. Confirm the warm run actually loaded compiled blocks. For each comparison use the same title/version, checkpoint, repeatable camera sequence, patch settings, driver, resolution, frame cap and shader cache condition. Disable generated frames. Repeat runs under comparable temperatures and report frame-time percentiles, low FPS, CPU/GPU frame timing and utilization, memory, compilation duration, artifact size, and fallback time where available. Include sustained gameplay runs of at least 30 minutes after shorter correctness passes.
+
+## Reference implementations and license decisions
+
+| Reference | Reviewed revision | Application here |
+| --- | --- | --- |
+| [Bloodborne compiler](https://github.com/ducvd89/Bloodborne-android-rebuild-tool) | `6ebb33b0c729a3942fddaa03965360c699d7d900` | FEX frontend, separate LLVM lowering, sorted image-relative unit table, FDE discovery with secondary and gap entries, switch recovery and native/LLVM and FEX ASM differential runners. Its GPL-3.0-or-later license carries section 7 terms for notices and modification marking. Consider it as a separately built tool with its own notices if generalized inputs become available. |
+| [Bloodborne runtime](https://github.com/ducvd89/Bloodborne-Android) | `d9750900a6472eedc511748e1e640a8798533075` | GPL-2.0-or-later CPU backend demonstrates per-thread register state, ARM64 bridge assembly, indirect dispatch caching, unwound returns, and dirty entries based on changes to executable bytes. Unit ABI, game-specific hooks, runtime image layout and assumptions in bridge signatures need verification or adaptation. |
+| [God of War III fork](https://github.com/erickmendes22/gow3_android_daedalus_fork) | `c09b82fbea4415490b7f19c5053cf7f84d1f9e2f` | This checkout carries a FEX CPU backend and a GPLv2 license text. Its CPU glue is a portability reference. |
+| [Second Son AOT branch](https://github.com/erickmendes22/iss_android/tree/feature/second-son-arm64-aot) | `0caf8a3e5d2139313bbc1185840b2a860f008b4b` | Local preparation uses title-specific input/module/compiler hashes. CI stages components from separate artifacts and patches an upstream native CPU implementation. Audit the license of each staged artifact before considering reuse. |
+| [FEX](https://github.com/FEX-Emu/FEX), [LLVM](https://github.com/llvm/llvm-project), [Uncharted PC](https://github.com/Supermedo/uncharted_pc) | See baseline and [Android notices](../android/LICENSES.md) | FEX is MIT, LLVM is Apache-2.0 with LLVM exception, and the port's PC-derived sources are GPL-2.0-or-later. Keep component notices for any distribution. |
+
+Bloodborne's compiler docs describe an image-relative ABI with LLVM functions over a shared guest state and an exported unit table. FDEs supply initial bounds, with secondary entries and gap units providing additional targets and dirty-code guards detecting runtime variation. The differential runner compares return registers, stack, vectors and modified memory, and tracks inputs that fault or time out. For Uncharted, collecting skips separately and testing callbacks, fibers and exception resumes requires dedicated coverage. Bloodborne's offsets, identifiers and TSO choices are title-specific. This change imports no source from the reference repositories.
+
+## Desktop experiment
+
+The checkout already includes `ps4lift`, a Remill-to-LLVM lifter, a PS4-specific Remill semantics overlay, a trace dispatcher, and an existing libc differential harness. `build_aot.py` makes the inventory-to-shared-library step repeatable with bounded concurrency. It records the input image, range list, lifter and output SHA-256 digests, the target and load base, and per-chunk counters. It requires a new output directory and publishes it only after successful linking. It rejects reported lift failures, missing blocks, error stubs, x87 stubs and async hypercalls. Indirect dispatch and synchronous hypercalls require runtime coverage. Function seeds and trace counts alone cannot establish executed or executable coverage.
+
+Build the existing patched Remill using `android/scripts/wsl/setup_remill.sh` and `android/scripts/remill/apply.sh`. The setup targets LLVM 22 and the overlay references Remill `56918a8c2554088e93389e97d292f4035286506c`. Use a compatible LLVM for the lifter and code generator, including matching bitcode versions. Build the lifter with the Remill install and patched dependency prefixes:
+
+```sh
+cmake -S android/tools/ps4lift -B /tmp/ps4lift-build -G Ninja \
+  -DCMAKE_PREFIX_PATH="/path/to/remill/install;/path/to/remill/dependencies/install" \
+  -DCMAKE_CXX_COMPILER=clang++-22 -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/ps4lift-build
+python android/scripts/inventory/extract_code.py /path/to/extracted/game /tmp/ps4-inventory
+python android/scripts/lift/build_aot.py /tmp/ps4-inventory/eboot.json /tmp/eboot-native \
+  --ps4lift /tmp/ps4lift-build/ps4lift \
+  --codegen-clang "$(command -v clang-22)" \
+  --clang /path/to/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+python -m pytest -q tests/test_aot_build.py
+```
+
+The same inventory script can identify big2, big3, libc and libSceFios2. Each invocation handles one unlinked, single-executable-segment image at a fixed guest load base. The output is an experimental `ps4rt` library for the harness. The tests exercise packaging and failure handling with a substitute lifter. A separate cross-link smoke run used the real NDK Clang and existing runtime, with synthetic LLVM bitcode standing in for lifted code. AArch64 ELF format and successful linking were verified on desktop. The local NDK uses LLVM 21 and CMake could not locate the patched Remill package for the LLVM 22 lifter. Guest translation and native execution still need verification with the real lifter and an ARM64 runner.
+
+## Runtime integration and remaining validation
+
+Use the prepared image layout, module identities, and effective patches as compiler inputs. Runtime-generated veneers need stable guest identities or validated indirection. Record immutable code fingerprints and track writes to executable pages, including renderer-related protection. A cache manifest for the eventual launcher must reject mismatched images, versions, patch sets, CPU requirements and ABI before loading. Digest integrity alone cannot establish who produced an imported native library.
+
+Keep the renderer and the current CPU call sites stable. Extend the guest state and ABI to cover full flags, vector and FP state, segment bases and arbitrary valid resume points. The existing `GuestContext` is sufficient for its present fiber interface but is only a subset of architectural state. Verify signature-aware import and callback bridging, float and aggregate results, TLS, stack restoration, memory ordering and split atomics. Validate software faults, native-to-guest PC reporting, game unwinding, renderer page protection, and dynamic invalidation before gameplay. Prefer separate FEX profiling and recompilation until a complete state transfer can be demonstrated.
+
+The prototype has no launcher integration or gameplay backend. Physical device tests, instruction differential results, full collection support, and standalone gameplay benchmarks remain open.

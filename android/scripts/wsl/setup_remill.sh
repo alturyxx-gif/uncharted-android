@@ -20,7 +20,11 @@ build)
     export CC=clang-$LLVM_VERSION CXX=clang++-$LLVM_VERSION
     LLVM_PREFIX=$(llvm-config-"$LLVM_VERSION" --prefix)
     mkdir -p "$SRC"
-    [[ -d $SRC/remill ]] || git clone https://github.com/lifting-bits/remill.git "$SRC/remill"
+    if [[ ! -d $SRC/remill ]]; then
+        remill_rev=56918a8c2554088e93389e97d292f4035286506c
+        git clone --no-checkout https://github.com/lifting-bits/remill.git "$SRC/remill"
+        git -C "$SRC/remill" checkout --detach "$remill_rev"
+    fi
     cd "$SRC/remill"
     git log -1 --format='remill %h %cs %s'
     cmake -G Ninja -S dependencies -B dependencies/build -DUSE_EXTERNAL_LLVM=ON -DENABLE_SLEIGH=ON \
