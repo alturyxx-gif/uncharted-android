@@ -16,7 +16,8 @@ clang=${CLANG:-clang}
 "$clang" -nostdlib -shared -fuse-ld=lld -Wl,--eh-frame-hdr,-Bsymbolic,-e,aot_integer,-z,max-page-size=16384 "$data/kernels.S" -o eboot.bin
 "$clang" -O2 "$data/run_kernels.c" "$data/kernels.S" -o native
 ./native > native.txt
-python3 "$root/android/scripts/inventory/extract_code.py" "$work" "$work/inventory"
+generate_headers() {
+python3 "$root/android/scripts/inventory/extract_code.py" "$PWD" "$PWD/inventory"
 python3 - <<'PY'
 import json, subprocess
 with open('kernel_addresses.h', 'w') as out:
@@ -28,6 +29,8 @@ with open('kernel_addresses.h', 'w') as out:
         if name.startswith('aot_'):
             print(f'#define {name} {0x800000000 + int(address, 16):#x}ULL', file=out)
 PY
+}
+generate_headers
 "$BB_RECOMP" --elf eboot.bin --so "$work/libbbaot.so" --target aarch64 --host oryon --scalar-tso --verify-llvm \
     -O3 --reg-calls --dispatch-cache --resume-entries --jobs 2 --ndk "$NDK" --progress > compile.log 2>&1
 "$cc" -O2 -DAOT_FEX -I. -I"$root/src" -c "$data/run_kernels.c" -o fex-run.o
@@ -54,3 +57,14 @@ if [[ -n ${QEMU:-} && -n ${ARM_SYSROOT:-} ]]; then
     "$QEMU" -cpu max -L "$ARM_SYSROOT" ./qemu-reference > qemu-reference.txt
     diff -u native.txt qemu-reference.txt
 fi
+
+# Exercise actual registered host veneers, nested callbacks and TLS on multiple threads.
+mkdir -p "$work/host"; cd "$work/host"
+"$clang" -nostdlib -shared -fuse-ld=lld -Wl,--eh-frame-hdr,-Bsymbolic,-e,aot_host_sysv,-z,max-page-size=16384 \
+    "$data/host_kernels.S" -o eboot.bin
+generate_headers
+"$BB_RECOMP" --elf eboot.bin --so "$PWD/libbbaot.so" --target aarch64 --host oryon --scalar-tso --verify-llvm \
+    -O3 --reg-calls --dispatch-cache --resume-entries --jobs 2 --ndk "$NDK" --progress > compile.log 2>&1
+"$cc" -O2 -I. -I"$root/src" -I"$data" "$data/android_host_test.c" -L"$work" -lmain -ldl -o android-host-test
+# On Android: cd host; BB_CPU=aot BB_AOT_LIB=./libbbaot.so LD_LIBRARY_PATH=.. ./android-host-test
+# Also run BB_CPU=fex LD_LIBRARY_PATH=.. ./android-host-test.

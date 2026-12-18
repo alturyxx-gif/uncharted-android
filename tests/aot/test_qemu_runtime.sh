@@ -25,8 +25,9 @@ link=(--target=aarch64-linux-gnu --sysroot="$ARM_SYSROOT" -fuse-ld=lld -nostdlib
 cat result.log
 "$cxx" "${common[@]}" "${cxx_headers[@]}" -std=c++20 -fPIC -I"$root/src" -c "$root/src/aot/aot_core.cpp" -o aot-core.o
 "$cxx" "${common[@]}" "${cxx_headers[@]}" -std=c++20 -fPIC -I"$root/src" -c "$root/tests/aot/qemu_cpu_services.cpp" -o services.o
+"$cxx" "${common[@]}" "${cxx_headers[@]}" -std=c++20 -fPIC -I"$root/src" -c "$root/src/aot/arm64_host_call.cpp" -o arm64-host-call.o
 "$cxx" "${link[@]}" -shared -Wl,-soname,libmain.so,-z,global "$ARM_SYSROOT/lib/crti.o" "$ARM_GCC_DIR/crtbeginS.o" \
-    aot-core.o services.o "${cxx_libs[@]}" "$ARM_GCC_DIR/crtendS.o" "$ARM_SYSROOT/lib/crtn.o" -o libmain.so
+    aot-core.o services.o arm64-host-call.o "${cxx_libs[@]}" "$ARM_GCC_DIR/crtendS.o" "$ARM_SYSROOT/lib/crtn.o" -o libmain.so
 # Re-link the exact Android-emitted code objects with Linux's libm so the full core can run them in QEMU user mode.
 "$cc" "${link[@]}" -shared -Wl,-soname,libbbaot-linux.so,-Bsymbolic,--no-as-needed \
     "$fixture"/libbbaot.so.*.o "$fixture/libbbaot.table.o" "$fixture/libbbaot.helpers.o" \
@@ -54,3 +55,14 @@ if "$QEMU" -cpu max -L "$ARM_SYSROOT" -E "LD_LIBRARY_PATH=$out" -E "BB_AOT_LIB=$
     echo 'Modified executable was incorrectly accepted' >&2; exit 1
 fi
 grep -q 'rejecting incompatible library' rejection.log
+
+# Reuse the production bridge and actual generated ARM64 host-call units, with a small Linux veneer registry.
+cd "$out"
+"$cc" "${link[@]}" -shared -Wl,-soname,libbbaot-host-linux.so,-Bsymbolic,--no-as-needed \
+    "$fixture"/host/libbbaot.so.*.o "$fixture/host/libbbaot.table.o" "$fixture/host/libbbaot.helpers.o" \
+    -L. -lmain -L"$ARM_SYSROOT/lib" -lm -lc -o libbbaot-host-linux.so
+"$cc" "${common[@]}" -I"$fixture/host" -I"$root/src" -I"$root/tests/aot" -c "$root/tests/aot/android_host_test.c" -o host-run.o
+"$cxx" "${link[@]}" "${crt[@]}" host-run.o -L. -lmain "${cxx_libs[@]}" "${crt_end[@]}" -o host-runtime-smoke
+cd "$fixture/host"
+"$QEMU" -cpu max -L "$ARM_SYSROOT" -E "LD_LIBRARY_PATH=$out" -E "BB_AOT_LIB=$out/libbbaot-host-linux.so" "$out/host-runtime-smoke" > "$out/host-runtime.txt"
+grep 'PASS: SysV and Microsoft host arguments, nested guest callbacks and per-thread TLS' "$out/host-runtime.txt"
