@@ -77,6 +77,20 @@ The dark water in U1 at 960x540 was reproduced in the older profiler APK (revisi
 
 Raw local captures: `out/aot-phone-smoke/`, prefixes `u1-540p30-aot`, `u1-540p30-fex-warm`, `u2-540p30-aot-retry`, `u2-540p30-fex-warm`, `u3-540p30-aot`, and `u3-540p30-fex-warm`. Water reference screenshots and logs are under `out/aot-phone-smoke/water/`. The local compiled packages are under `out/aot-arm64/u{1,2,3}/android-540p/`; generated game code remains outside source control.
 
+## U3 museum CPU sampling
+
+Three 60-second Simpleperf captures at 540p30, with the same graphics settings, used `cpu-clock` at 500 Hz. All recorded zero lost samples. The user loaded the museum before each capture. Samples are weighted equally at 2 ms of scheduled CPU time. The indexed lookup change in de84612d replaces binary search with an immutable open-addressed exact-entry index and avoids atomic claims for occupied inline-cache slots. It does not change the compiled game library ABI.
+
+| Backend | CPU samples | Sampled CPU time (s) | Job-worker lookup samples | Lookup share | Battery °C start → end |
+|---|---:|---:|---:|---:|---|
+| Warm FEX | 65,358 | 130.716 | — | — | 36.4 → 36.9 |
+| AOT before | 72,290 | 144.580 | 5,265 | 7.28% | 37.1 → 37.6 |
+| AOT indexed | 68,641 | 137.282 | 458 | 0.67% | 37.1 → 37.5 |
+
+The indexed run reduced sampled CPU time by 5.0% relative to the previous AOT run and reduced job-worker lookup samples by 91.3%, while holding 30 FPS. Optimized AOT still spent about 5.0% more sampled CPU time than the earlier warm FEX capture. Temperatures for the AOT pair were closely matched; the FEX capture started cooler. Repeated alternating runs are needed to quantify variance. GPU recording and command-processing threads are now the largest individually identified symbols; further CPU recompilation optimization should focus on the remaining guest execution and runtime transition costs rather than changing renderer behavior.
+
+Raw profiles, reports and logs: `out/aot-phone-profile/u3-museum-{fex,aot,aot-indexed}/`.
+
 ## Remaining validation
 
 - Extended Android gameplay validation for audio, graphics, guest fibers, saves, lifecycle, progression and game switching. Initial gameplay is verified for the three titles above.
