@@ -105,6 +105,12 @@ int main() {
     const UnitEntry units[] = {{0x1000, nullptr}, {0x11010, nullptr}};
     void* bodies[] = {reinterpret_cast<void*>(0x10000), reinterpret_cast<void*>(0x20000)};
     E.units = units; E.bodies = bodies; E.count = 2;
+    BuildLookup();
+    assert(Find(units[0].vaddr) == &units[0]);
+    assert(Find(units[1].vaddr) == &units[1]);
+    assert(Find(units[0].vaddr + 1) == nullptr);
+    assert(Find(0) == nullptr);
+    assert(bbr_lookup_c(E.base + units[0].vaddr + 1) == nullptr);
     const uint64_t first = E.base + units[0].vaddr, second = E.base + units[1].vaddr;
     auto slot = [](uint64_t a) { return ((a >> 4) ^ (a >> 16)) & 4095; };
     assert(slot(first) == slot(second));

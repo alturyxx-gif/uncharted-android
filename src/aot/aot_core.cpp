@@ -11,6 +11,7 @@
 #include "aot_state.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -74,6 +75,10 @@ struct Engine {
     const UnitEntry* units = nullptr;
     void* const* bodies = nullptr;          // bbr_units_c (register calls)
     uint64_t count = 0;
+    // Immutable after loading: an exact guest offset -> unit index table.
+    struct LookupSlot { uint64_t offset; const UnitEntry* unit; };
+    std::vector<LookupSlot> lookup;
+    unsigned lookup_shift = 0;
     const uint64_t* ends = nullptr;
     const uint64_t* ehashes = nullptr;
     const uint8_t* extra = nullptr;
@@ -112,11 +117,34 @@ Thread* Current() {
     return t;
 }
 
-// The unit starting exactly at `offset`, by binary search over the sorted table.
+// Multiplicative hashing takes high bits, including for aligned guest entry points.
+inline size_t LookupBucket(uint64_t offset) {
+    return (offset * UINT64_C(0x9e3779b97f4a7c15)) >> E.lookup_shift;
+}
+
+void BuildLookup() {
+    const size_t capacity = std::bit_ceil(std::max<size_t>(2, E.count * 2));
+    E.lookup.assign(capacity, {});
+    E.lookup_shift = 64 - std::countr_zero(capacity);
+    for (uint64_t i = 0; i < E.count; ++i) {
+        const UnitEntry* unit = E.units + i;
+        size_t slot = LookupBucket(unit->vaddr);
+        while (E.lookup[slot].unit) slot = (slot + 1) & (capacity - 1);
+        E.lookup[slot] = {unit->vaddr, unit};
+    }
+}
+
+// Exact entry lookup, including unaligned and thunk entry points. A missing
+// address is still handled by the dispatcher, including resume and host calls.
 inline const UnitEntry* Find(uint64_t offset) {
-    const UnitEntry* end = E.units + E.count;
-    const UnitEntry* u = std::lower_bound(E.units, end, offset, [](const UnitEntry& e, uint64_t v) { return e.vaddr < v; });
-    return u != end && u->vaddr == offset ? u : nullptr;
+    const auto* table = E.lookup.data();
+    const size_t mask = E.lookup.size() - 1;
+    size_t slot = LookupBucket(offset);
+    while (table[slot].unit) {
+        if (table[slot].offset == offset) return table[slot].unit;
+        slot = (slot + 1) & mask;
+    }
+    return nullptr;
 }
 inline UnitFn Lookup(uint64_t offset) {
     const UnitEntry* u = Find(offset);
@@ -402,6 +430,7 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
     *base = image_base;
     E.hooks = *hooks;
     if (!CheckImage()) return -1;
+    BuildLookup();
     E.host_units.reserve(E.count * (E.bodies ? 2 : 1));
     for (uint64_t i = 0; i < E.count; ++i) {
         E.host_units.push_back({reinterpret_cast<uintptr_t>(E.units[i].fn), E.units[i].vaddr});
@@ -586,7 +615,8 @@ BBR_EXPORT void* bbr_lookup_c(uint64_t target) {
         // Claim the empty slot before writing its body; two guest threads may collide here.
         // 1 is a reserved, non-executable guest address and cannot match an inline lookup.
         uint64_t empty = 0;
-        if (__atomic_compare_exchange_n(&e.target, &empty, uint64_t(1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&e.target, __ATOMIC_RELAXED) == 0 &&
+            __atomic_compare_exchange_n(&e.target, &empty, uint64_t(1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             e.fn = body;
             __atomic_store_n(&e.target, target, __ATOMIC_RELEASE);
         }
