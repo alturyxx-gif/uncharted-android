@@ -130,6 +130,20 @@ int main() {
                (entry.target == second && entry.fn == bodies[1]));
     }
 
+    // The expanded cache distinguishes these legacy collisions. Both slots
+    // must publish the exact body and remain usable by older unit libraries.
+    static std::remove_pointer_t<decltype(E.cache)> large_cache[16384];
+    E.cache = large_cache;
+    E.cache_mask = 16383;
+    assert(bbr_lookup_c(first) == bodies[0]);
+    assert(bbr_lookup_c(second) == bodies[1]);
+    const auto large_slot = [](uint64_t address) { return ((address >> 4) ^ (address >> 16)) & 16383; };
+    assert(large_slot(first) != large_slot(second));
+    assert(large_cache[large_slot(first)].target == first);
+    assert(large_cache[large_slot(second)].target == second);
+    assert(large_cache[large_slot(first)].fn == bodies[0]);
+    assert(large_cache[large_slot(second)].fn == bodies[1]);
+
     // Check a unit spanning an inaccessible page: the image is incompatible, not a host fault.
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     auto* unreadable = static_cast<unsigned char*>(mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));

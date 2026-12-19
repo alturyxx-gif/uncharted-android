@@ -193,14 +193,18 @@ const HostFunction* AotHostEntry(uint64_t target) {
   return f.veneer == target ? &f : nullptr;
 }
 
-int AotIsHost(uint64_t target) { return AotHostEntry(target) != nullptr; }
+const void* AotResolveHost(uint64_t target) { return AotHostEntry(target); }
+unsigned AotStackWords(const void* entry) {
+  const auto* f = static_cast<const HostFunction*>(entry);
+  if (f->mutex_call) return 0;
+  return f->abi == GUEST_ABI_MS ? 16 : 10;
+}
 const char* AotHostName(uint64_t target) {
   const auto* f = AotHostEntry(target);
   return f ? f->name : nullptr;
 }
-AotHostResult AotCallHost(uint64_t target, const uint64_t* gpr, const uint64_t (*xmm)[2], const uint64_t* stack) {
-  const auto* f = AotHostEntry(target);
-  if (!f) Fatal("AOT host call to an unregistered veneer");
+AotHostResult AotCallHost(const void* entry, const uint64_t* gpr, const uint64_t (*xmm)[2], const uint64_t* stack) {
+  const auto* f = static_cast<const HostFunction*>(entry);
   BBP_ADD(hle_calls, 1);
   const uint64_t prof_enter = bbp_sample64() ? bbp_now() : 0;
   // The fast mutex handlers return an integer. The generic bridge matches the FEX path.
@@ -211,7 +215,7 @@ AotHostResult AotCallHost(uint64_t target, const uint64_t* gpr, const uint64_t (
     BBP_ADD(hle_samples, 1);
     BBP_ADD(hle_sample_ns, ns);
     if (bbp_deep) {
-      const uintptr_t id = (target - g_veneer_begin.load(std::memory_order_relaxed)) / kVeneerSize - 2;
+      const uintptr_t id = (f->veneer - g_veneer_begin.load(std::memory_order_relaxed)) / kVeneerSize - 2;
       if (id < kHleProf) {
         auto& profile = g_hle_prof[id];
         profile.samples.fetch_add(1, std::memory_order_relaxed);
@@ -1652,7 +1656,7 @@ void guest_cpu_code_cache(const char* image_path, const void* image, uint64_t si
     constexpr unsigned long required2 = HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_I8MM | HWCAP2_BF16;
     if ((getauxval(AT_HWCAP) & required) != required || (getauxval(AT_HWCAP2) & required2) != required2)
       Fatal("initial AOT libraries require Snapdragon 8 Elite/Oryon CPU features");
-    const AotHooks hooks {AotIsHost, AotCallHost, nullptr, AotCpuid, AotRdtsc, AotHostName};
+    const AotHooks hooks {nullptr, nullptr, nullptr, AotCpuid, AotRdtsc, AotHostName, AotResolveHost, AotCallHost, AotStackWords};
     if (aot_load(lib, reinterpret_cast<uintptr_t>(image), size, &hooks)) Fatal("AOT library rejected");
     if (bbp_detail) bbp_add_reporter(AotReport);
     if (bbp_deep) bbp_add_reporter(HleReport);

@@ -12,9 +12,10 @@ const Host* lookup(uint64_t target) {
     const uint64_t offset = target - host_base;
     return offset % 16 == 0 && offset / 16 < host_count ? &hosts[offset / 16] : nullptr;
 }
-int is_host(uint64_t target) { return lookup(target) != nullptr; }
-AotHostResult call_host(uint64_t target, const uint64_t* gpr, const uint64_t (*xmm)[2], const uint64_t* stack) {
-    const auto* host = lookup(target);
+const void* resolve_host(uint64_t target) { return lookup(target); }
+unsigned stack_words(const void* entry) { return static_cast<const Host*>(entry)->abi == GUEST_ABI_MS ? 16 : 10; }
+AotHostResult call_host(const void* entry, const uint64_t* gpr, const uint64_t (*xmm)[2], const uint64_t* stack) {
+    const auto* host = static_cast<const Host*>(entry);
     if (!host) std::_Exit(31);
     return aot_arm64_call_host(host->fn, host->abi, gpr, xmm, stack);
 }
@@ -28,7 +29,7 @@ int guest_cpu_signal(int, void*, void*) { return 0; }
 void guest_cpu_code_cache_crashed(int, void*) {}
 void guest_cpu_code_cache(const char*, const void* image, uint64_t size, const uint64_t (*)[2], size_t,
                           const uint64_t*, size_t, int stable) {
-    const AotHooks hooks {is_host, call_host, nullptr, nullptr, nullptr, nullptr};
+    const AotHooks hooks {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, resolve_host, call_host, stack_words};
     const char* lib = std::getenv("BB_AOT_LIB");
     if (!stable || !lib || aot_load(lib, reinterpret_cast<uintptr_t>(image), size, &hooks)) std::_Exit(31);
 }

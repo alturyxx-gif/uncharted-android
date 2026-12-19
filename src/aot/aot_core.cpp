@@ -92,6 +92,7 @@ struct Engine {
     const uint8_t* extra = nullptr;
     uint8_t* dirty_flags = nullptr;         // bbr_dirty (the library's, the units test it)
     struct { uint64_t target; void* fn; }* cache = nullptr;  // bbr_dispatch_cache
+    uint64_t cache_mask = 4095; // legacy compiler libraries
     const GranRec* funcs = nullptr;
     uint64_t nfuncs = 0;
     const uint8_t* granular = nullptr;
@@ -206,7 +207,7 @@ void NoteMiss(const char* kind, uint64_t target, const GuestState* s) {
     std::fputs(line, stderr);
 }
 
-void HostCall(GuestState* s, uint64_t target, Thread* t);
+void HostCall(GuestState* s, uint64_t target, Thread* t, const void* host = nullptr);
 
 // Code with no unit: the fallback CPU, else the game stops (strict: the misses log lists what the next build needs).
 void Miss(GuestState* s, uint64_t target, bool call, const char* kind) {
@@ -221,27 +222,30 @@ void Run(GuestState* s, uint64_t target, bool call, Thread* t) {
     if (offset < E.size) {
         if (UnitFn fn = Lookup(offset)) { ++t->dispatches; s->rip = target; fn(s); return; }
     }
-    if (E.hooks.is_host && E.hooks.is_host(target)) { HostCall(s, target, t); return; }
+    if (E.hooks.resolve_host) {
+        if (const void* host = E.hooks.resolve_host(target)) { HostCall(s, target, t, host); return; }
+    } else if (E.hooks.is_host && E.hooks.is_host(target)) { HostCall(s, target, t); return; }
     if (offset < E.size && EnterInside(s, target, t)) return;
     Miss(s, target, call, offset < E.size ? (call ? "call" : "jump") : "outside");
 }
 
 // A host function: the arguments from the guest registers, the result back, and the guest's `ret` (unless the host
 // function replaced the state: a fiber switch, guest_context_set).
-void HostCall(GuestState* s, uint64_t target, Thread* t) {
+void HostCall(GuestState* s, uint64_t target, Thread* t, const void* host) {
     const int saved_in = t->in_host, saved_replaced = t->replaced;
     const uint64_t saved_rip = t->replaced_rip;
     t->in_host = 1; t->replaced = 0;
     ++t->host_calls;
     const uint64_t rsp = s->gregs[RSP];
     uint64_t stack[16] = {};
-    {
+    const unsigned stack_words = host && E.hooks.stack_words ? E.hooks.stack_words(host) : 16;
+    if (stack_words) {
         // A fiber has its own guest stack, which can be above or below the thread's stack.
         // Bound the argument reads by the active stack rather than the suspended thread's stack.
         const uint64_t from = rsp + 8;
         const uint64_t fiber_top = runtime_fiber_stack_top(rsp);
         const uint64_t top = fiber_top ? fiber_top : t->stack_top;
-        uint64_t n = 16;
+        uint64_t n = std::min<unsigned>(stack_words, 16);
         if (top && from < top) n = std::min<uint64_t>(n, (top - from) / 8);
         else if (top) n = 0;
         std::memcpy(stack, reinterpret_cast<const void*>(from), n * 8);
@@ -267,7 +271,8 @@ void HostCall(GuestState* s, uint64_t target, Thread* t) {
         for (int i = 0; i < 6; ++i) rec->a[i] = s->gregs[regs[i]];
         rec->result = ~0ull;
     }
-    const AotHostResult r = E.hooks.call_host(target, s->gregs, s->xmm.sse.data, stack);
+    const AotHostResult r = host ? E.hooks.call_resolved(host, s->gregs, s->xmm.sse.data, stack)
+                                 : E.hooks.call_host(target, s->gregs, s->xmm.sse.data, stack);
     if (rec) rec->result = r.rax;
     if (!t->replaced) {
         s->gregs[RAX] = r.rax;
@@ -426,7 +431,16 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
     E.dirty_flags = Sym<uint8_t*>("bbr_dirty");
     E.resume_entries = *flags & 1;
     if (*flags & 64) E.bodies = Sym<void* const*>("bbr_units_c");
-    if (*flags & 32) E.cache = reinterpret_cast<decltype(E.cache)>(dlsym(E.so, "bbr_dispatch_cache"));
+    if (*flags & 32) {
+        E.cache = reinterpret_cast<decltype(E.cache)>(dlsym(E.so, "bbr_dispatch_cache"));
+        if (const auto* entries = Sym<const uint64_t*>("bbr_dispatch_cache_count")) {
+            if (*entries < 4096 || *entries > 65536 || !std::has_single_bit(*entries)) {
+                std::fprintf(stderr, "AOT: invalid dispatch cache size\n");
+                return -1;
+            }
+            E.cache_mask = *entries - 1;
+        }
+    }
     E.funcs = Sym<const GranRec*>("bbr_funcs");
     const auto* nf = Sym<const uint64_t*>("bbr_func_count");
     E.nfuncs = nf ? *nf : 0;
@@ -619,7 +633,7 @@ BBR_EXPORT void* bbr_lookup_c(uint64_t target) {
     if (!u) return nullptr;
     void* body = E.bodies[u - E.units];
     if (E.cache) {
-        auto& e = E.cache[((target >> 4) ^ (target >> 16)) & 4095];
+        auto& e = E.cache[((target >> 4) ^ (target >> 16)) & E.cache_mask];
         // Claim the empty slot before writing its body; two guest threads may collide here.
         // 1 is a reserved, non-executable guest address and cannot match an inline lookup.
         uint64_t empty = 0;

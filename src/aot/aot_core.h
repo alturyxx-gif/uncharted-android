@@ -26,6 +26,12 @@ typedef struct {
     uint64_t (*cpuid)(uint64_t leaf, uint64_t subleaf, uint64_t *hi);
     uint64_t (*rdtsc)(void);
     const char *(*host_name)(uint64_t target); /* for traces; may be null */
+    /* Optional paired fast path for backends with immutable host registrations.
+     * resolve_host returns a checked, opaque host entry; call_resolved uses that entry.
+     * stack_words returns the number of guest stack words needed (up to 16). */
+    const void *(*resolve_host)(uint64_t target);
+    AotHostResult (*call_resolved)(const void *entry, const uint64_t *gpr, const uint64_t (*xmm)[2], const uint64_t *stack);
+    unsigned (*stack_words)(const void *entry);
 } AotHooks;
 
 /* Loads the library and checks it against the image the port runs (mapped at `image_base`, `image_size` bytes). 0: on. */

@@ -163,7 +163,7 @@ void guest_cpu_code_cache(const char *image_path, const void *image, uint64_t si
             fflush(NULL);
             _exit(31);
         }
-        static const AotHooks hooks = {aot_is_host, aot_call_host, NULL, aot_cpuid, aot_rdtsc, aot_host_name};
+        static const AotHooks hooks = {aot_is_host, aot_call_host, NULL, aot_cpuid, aot_rdtsc, aot_host_name, NULL, NULL, NULL};
         const char *lib = getenv("BB_AOT_LIB");
         if (!lib || aot_load(lib, (uintptr_t)image, size, &hooks)) {
             fprintf(stderr, "STOP: BB_CPU=aot needs BB_AOT_LIB=<the unit library of this image>\n");
