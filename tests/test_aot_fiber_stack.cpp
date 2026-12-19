@@ -68,6 +68,7 @@ int main() {
     assert(runtime_fiber_stack_top(thread_top - 128) == 0);
 
     Thread t;
+    assert(ThreadFromState(&t.s) == &t);
     t.stack_top = thread_top;
     E.hooks.call_host = capture_call;
     // A real host call with 16 stack arguments.

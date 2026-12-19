@@ -13,6 +13,8 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstddef>
+#include <type_traits>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +66,12 @@ struct Thread {
     unsigned ring_n = 0;
     uint64_t host_calls = 0, dispatches = 0, resumes = 0;
 };
+// Every compiled unit receives the state embedded in its owning Thread.
+// Recover it directly on runtime helper calls to avoid Android dynamic TLS.
+static_assert(std::is_standard_layout_v<Thread> && offsetof(Thread, s) == 0);
+inline Thread* ThreadFromState(GuestState* state) {
+    return reinterpret_cast<Thread*>(state);
+}
 thread_local Thread* t_self;
 // BB_AOT_HOST_DUMP=<dir>: every 10 s each thread's recent host calls (its BB_AOT_HOST_TRACE ring) to <dir>/<tid>.txt
 std::mutex g_threads_lock;
@@ -598,9 +606,9 @@ extern "C" int aot_describe_fault(char* out, size_t size, uintptr_t host_pc) {
 // ============================================================================== the functions the library calls ====
 BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
     // s->rip = target is set by the unit; a call's return address is at [rsp]
-    Run(s, target, true, Current());
+    Run(s, target, true, ThreadFromState(s));
 }
-BBR_EXPORT void bbr_dispatch_tail(GuestState* s) { Run(s, s->rip, false, Current()); }
+BBR_EXPORT void bbr_dispatch_tail(GuestState* s) { Run(s, s->rip, false, ThreadFromState(s)); }
 
 // Register calls (--reg-calls): the body of the unit at `target`, or null (host function, inside a function, missing:
 // the caller takes bbr_dispatch). With the dispatch cache the entry is filled, written once (fn, then target).
@@ -628,7 +636,7 @@ BBR_EXPORT void* bbr_lookup_c(uint64_t target) {
 // continue there from this host frame when a unit (or a resume entry) has it, nesting at most 16 deep; otherwise return and
 // let the callers unwind to a dispatcher loop.
 BBR_EXPORT void bbr_unwound(GuestState* s) {
-    Thread* t = Current();
+    Thread* t = ThreadFromState(s);
     const uint64_t offset = s->rip - E.base;
     if (offset >= E.size || t->unwound_depth >= 16) return;
     E.unwound_runs.fetch_add(1, std::memory_order_relaxed);
