@@ -35,3 +35,11 @@ Apply after 0001. Measured on the S25 Ultra with `tests/aot/phone_loop_bench.sh`
 ## 0003: Android loader link dependency
 
 Apply after 0002 when producing Uncharted phone libraries. The desktop-built compiler links AArch64 unit libraries against a stub with the SONAME `libmain.so`, which is the actual Uncharted Android loader exporting `bbr_*`. The separately distributed upstream bundled tool retains its original `libbbcpu.so` stub. This changes the final link, so existing completed compilation shards from otherwise identical inputs can be reused. Use `verify_android_aot.py` to check the link dependency and every compiled unit's bytes against a fresh Android-layout runtime dump before creating an import package.
+
+## 0004: Measured dispatch and lowering optimizations
+
+Apply after 0003. The expanded inline dispatch cache has 16,384 entries, with its size exported as `bbr_dispatch_cache_count`. The updated Uncharted runtime accepts the earlier 4,096-entry libraries as well. Both retain the immutable release/acquire cache-publishing protocol.
+
+For the optimized O3 build, proven low address bits eliminate a split-access guard when the entire access fits inside one 16-byte LSE2 granule. LLVM's loop unswitch pass can move invariant branch conditions out of loops while retaining the slow path. The existing acquire/release operations and split-access fallback remain in use.
+
+Optional `BBR_HOT_FUNCS=/absolute/path/to/hot-functions.txt` names a text file of hexadecimal guest unit offsets, one per line in descending sample count. The compiler groups hot functions and their direct branch/call targets within the normal shard byte budget, enabling module-local optimization across formerly separate shards. It retains the sorted runtime unit table and includes the chosen shard's function membership in its resume key. The package manifest records the profile file's SHA-256.

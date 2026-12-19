@@ -26,6 +26,7 @@ def main():
     p.add_argument('--elf', type=Path, required=True)
     p.add_argument('--prx-dir', type=Path, required=True)
     p.add_argument('--compiler', type=Path, required=True)
+    p.add_argument('--hot-functions', type=Path, help='Optional sampled guest unit list used to cluster compilation shards')
     p.add_argument('--library', type=Path, required=True)
     p.add_argument('--compile-log', type=Path, required=True)
     p.add_argument('--verification', type=Path, required=True, help='Report from verify_android_aot.py')
@@ -61,6 +62,9 @@ def main():
         'compiler_options': ['--target', 'aarch64', '--host', 'oryon', '--scalar-tso', '-O3',
                              '--reg-calls', '--dispatch-cache', '--resume-entries'],
     }
+    if a.hot_functions is not None:
+        manifest['hot_functions_sha256'] = digest(a.hot_functions)
+        manifest['compiler_options'].append('profile-guided-shard-cluster')
     a.output.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=a.output.name + '.', suffix='.partial', dir=a.output.parent)
     os.close(fd)

@@ -26,9 +26,11 @@ nice -n 10 stdbuf -oL -eL "$recomp" --elf "$elf" --boot "$input" --prx-dir "$prx
     --reg-calls --dispatch-cache --resume-entries --resume --extra-entries "$input.entries" --abi-unsafe "$input.unsafe" \
     --ndk "$ndk" --progress 2>&1 | tee "$log"
 verify_args=()
+package_args=()
+if [[ -n ${BBR_HOT_FUNCS:-} ]]; then package_args+=(--hot-functions "$BBR_HOT_FUNCS"); fi
 if [[ -n ${BB_ANDROID_LOADER:-} ]]; then verify_args+=(--loader "$BB_ANDROID_LOADER"); fi
 python3 "$here/verify_android_aot.py" --library "$lib" --compiler-input "$input" --dump "$output/dump" \
     --report "$output/work/verification.json" "${verify_args[@]}"
 python3 "$here/package_android_aot.py" --game "$game" --resolution "$resolution" --boot "$boot" --patch "$patch" \
     --compiler-input "$input" --elf "$elf" --prx-dir "$prx" --compiler "$recomp" --library "$lib" --compile-log "$log" \
-    --verification "$output/work/verification.json" "$output/$game-${height}p-aot.zip"
+    --verification "$output/work/verification.json" "${package_args[@]}" "$output/$game-${height}p-aot.zip"

@@ -1,0 +1,208 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -197,10 +197,11 @@
+     new GlobalVariable(m, dty, false, GlobalValue::ExternalLinkage, dinit, "bbr_dirty");
+     if (opt.dispatchCache) {
+       // Uncharted: the inline dispatch cache lives in the library (the units address it PC-relative, like bbr_dirty); the runtime
+-      // fills it through this exported symbol. 4096 entries {target, fn}, written once each (fn, then target with release).
+-      auto* cty = ArrayType::get(StructType::get(ctx, {i64, ptr}), 4096);
++      // fills it through this exported symbol. 16384 entries {target, fn}, written once each (fn, then target with release).
++      auto* cty = ArrayType::get(StructType::get(ctx, {i64, ptr}), 16384);
+       auto* gv = new GlobalVariable(m, cty, false, GlobalValue::ExternalLinkage, ConstantAggregateZero::get(cty), "bbr_dispatch_cache");
+       gv->setAlignment(Align(16));
++      new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, 16384), "bbr_dispatch_cache_count");
+     }
+   }
+   // bbr_funcs[]: the functions in address order with the contiguous run of bbr_units[] entries inside each (the entry unit
+@@ -626,6 +627,30 @@
+     return 0;
+   }
+   const unsigned nshards = std::max(1u, std::min<unsigned>(plan.shards, todo.size()));
++  // Optional sampled unit offsets, in descending hotness. Keep the hottest
++  // functions and their direct targets together so module-level inlining can
++  // eliminate cross-shard guest-state traffic without unbounded LTO memory.
++  std::vector<size_t> hot;
++  if (const char* path = getenv("BBR_HOT_FUNCS"); path && *path) {
++    FILE* f = fopen(path, "r");
++    if (!f) { perror(path); return 1; }
++    char line[128];
++    while (fgets(line, sizeof line, f)) {
++      char* end = nullptr;
++      const uint64_t address = strtoull(line, &end, 16);
++      if (end == line) continue;
++      auto it = std::upper_bound(funcs.begin(), funcs.end(), address,
++        [](uint64_t v, const Func& fn) { return v < fn.start; });
++      if (it == funcs.begin() || address >= (it - 1)->end) continue;
++      const size_t index = (it - 1) - funcs.begin();
++      if (std::binary_search(todo.begin(), todo.end(), index) &&
++          std::find(hot.begin(), hot.end(), index) == hot.end()) hot.push_back(index);
++    }
++    fclose(f);
++  }
++  std::map<size_t, std::vector<uint64_t>> hotTargets;
++  for (size_t index : hot) hotTargets.emplace(index, std::vector<uint64_t>{});
++  if (!hot.empty()) liftOpt.collectTargets = true;
+   // Shards of equal code size (compile time follows bytes, and the function sizes are very skewed).
+   std::vector<size_t> bound(nshards + 1, 0);
+   {
+@@ -660,6 +685,10 @@
+         const Func& f = funcs[todo[j]];
+         FuncResult fr;
+         lifter.lift(f, fr, nullptr, nullptr, nullptr, &rs);
++        if (!hot.empty()) {
++          auto it = hotTargets.find(todo[j]);
++          if (it != hotTargets.end()) it->second = std::move(fr.outTargets);
++        }
+         bbrWork("lift", liftedBytes += f.end - f.start, totalBytes);
+         if (!fr.weakJumps.empty()) { weak[id].push_back(f.start); for (auto& j : fr.weakJumps) weakRecs[id].push_back({f.start, j}); }
+         if (fr.status == LiftStatus::Failed || fr.status == LiftStatus::Crashed) part[id].push_back({f.start, f.end, false});
+@@ -698,6 +727,44 @@
+       } else perror(opt.granularList.c_str());
+     }
+   }
++  if (!hot.empty() && nshards > 1) {
++    const uint64_t budget = std::max<uint64_t>(1, totalBytes / nshards);
++    std::vector<size_t> first;
++    std::set<size_t> moved;
++    uint64_t bytes = 0;
++    auto add = [&](size_t index) {
++      if (moved.count(index) || !std::binary_search(todo.begin(), todo.end(), index)) return;
++      const uint64_t size = funcs[index].end - funcs[index].start;
++      if (size > budget - bytes) return;
++      first.push_back(index); moved.insert(index); bytes += size;
++    };
++    for (size_t index : hot) add(index);
++    for (size_t index : hot) if (moved.count(index)) {
++      for (uint64_t target : hotTargets.at(index)) {
++        auto it = std::upper_bound(funcs.begin(), funcs.end(), target,
++          [](uint64_t v, const Func& fn) { return v < fn.start; });
++        if (it != funcs.begin() && target < (it - 1)->end) add((it - 1) - funcs.begin());
++      }
++    }
++    const size_t clustered = first.size();
++    for (size_t index : todo) if (!moved.count(index)) first.push_back(index);
++    todo.swap(first);
++    // Keep the cluster within the normal shard byte budget; balance the rest.
++    bound[1] = clustered;
++    size_t j = clustered;
++    uint64_t acc = 0;
++    for (unsigned k = 2; k < nshards; ++k) {
++      const uint64_t target = (totalBytes - bytes) * (k - 1) / (nshards - 1);
++      while (j < todo.size() && acc < target &&
++             todo.size() - j > nshards - k) {
++        acc += funcs[todo[j]].end - funcs[todo[j]].start;
++        ++j;
++      }
++      bound[k] = j;
++    }
++    say("profile cluster: %zu functions (%" PRIu64 " x86 bytes), %zu hot roots\n", clustered, bytes, hot.size());
++  }
++  liftOpt.collectTargets = opt.lift.collectTargets;
+   std::vector<uint64_t> starts; // sorted unit entries
+   starts.reserve(pre.size());
+   for (auto& u : pre) starts.push_back(u.entry);
+@@ -773,18 +840,17 @@
+   std::vector<std::string> keys(nshards);
+   if (opt.resume && wantCode) {
+     std::vector<uint64_t> hullLo(nshards, ~0ull), hullHi(nshards, 0);
+-    std::vector<unsigned> shardOfPos(todo.size());
++    std::vector<unsigned> shardOfFunc(funcs.size(), nshards);
+     for (unsigned k = 0; k < nshards; ++k) for (size_t j = bound[k]; j < bound[k + 1]; ++j) {
+-      shardOfPos[j] = k;
++      shardOfFunc[todo[j]] = k;
+       hullLo[k] = std::min(hullLo[k], funcs[todo[j]].start); hullHi[k] = std::max(hullHi[k], funcs[todo[j]].end);
+     }
+     for (const UnitInfo& u : pre) {
+       auto it = std::upper_bound(funcs.begin(), funcs.end(), u.entry, [](uint64_t v, const Func& f) { return v < f.start; });
+       if (it == funcs.begin()) continue;
+       const size_t fi = (it - 1) - funcs.begin();
+-      auto tp = std::lower_bound(todo.begin(), todo.end(), fi);
+-      if (tp == todo.end() || *tp != fi) continue;
+-      const unsigned k = shardOfPos[tp - todo.begin()];
++      const unsigned k = shardOfFunc[fi];
++      if (k == nshards) continue;
+       hullLo[k] = std::min(hullLo[k], u.entry); hullHi[k] = std::max(hullHi[k], std::max(u.end, u.entry + 1));
+     }
+     for (unsigned k = 0; k < nshards; ++k) {
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -99,7 +99,7 @@
+   if (O.dispatchCache) {
+     // inline cache first (entries hold bodies with --reg-calls); a miss asks the runtime, which may fill the entry
+     auto* entryTy = StructType::get(C, {I64, Ptr});
+-    auto* arrTy = ArrayType::get(entryTy, 4096);
++    auto* arrTy = ArrayType::get(entryTy, 16384);
+     if (!dispatchCacheVar) {
+       dispatchCacheVar = M.getGlobalVariable("bbr_dispatch_cache");
+       if (!dispatchCacheVar) {
+@@ -109,7 +109,7 @@
+         dispatchCacheVar = gv;
+       }
+     }
+-    Value* h = b.CreateAnd(b.CreateXor(b.CreateLShr(target, 4), b.CreateLShr(target, 16)), ConstantInt::get(I64, 4095));
++    Value* h = b.CreateAnd(b.CreateXor(b.CreateLShr(target, 4), b.CreateLShr(target, 16)), ConstantInt::get(I64, 16383));
+     Value* e = b.CreateInBoundsGEP(arrTy, dispatchCacheVar, {ConstantInt::get(I64, 0), h});
+     auto* t = b.CreateAlignedLoad(I64, b.CreateStructGEP(entryTy, e, 0), Align(16));
+     t->setAtomic(AtomicOrdering::Acquire);
+@@ -666,7 +666,7 @@
+ // (docs/RECOMP_ABI.md, "Dispatch cache"): `bbr_dispatch_cache` is BBR_DISPATCH_CACHE_SIZE entries {uint64_t target; void
+ // (*fn)(GuestState*)}, 16-byte aligned; an entry is written once (fn first, then target with release) and never changed, so
+ // a reader that sees a target (acquire) sees its fn. A dirty unit stays correct through its own entry test.
+-static constexpr uint64_t kDispatchCacheSize = 4096;
++static constexpr uint64_t kDispatchCacheSize = 16384;
+ Value* Lower::dispatchCacheFn(Value* target, BasicBlock*& miss) {
+   auto* entryTy = StructType::get(C, {I64, Ptr});
+   if (!m.dispatchCacheVar) {
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -5,6 +5,8 @@
+ // zero-extends; 8/16-bit ops run as 32-bit ops); FPR values are <2 x i64>.
+ #include "lower_impl.h"
+ #include <llvm/IR/MDBuilder.h>
++#include <llvm/Analysis/ValueTracking.h>
++#include <llvm/Support/KnownBits.h>
+ 
+ using namespace llvm;
+ 
+@@ -831,6 +833,11 @@
+       return true;
+     }
+     if (m.O.tsoLse2) {
++      // Proven alignment or known low bits can eliminate the split-access
++      // check without weakening the ordering of any guest memory operation.
++      const auto bits = computeKnownBits(addr, m.M.getDataLayout());
++      const uint64_t lowMax = (~bits.Zero & APInt(64, 15)).getZExtValue();
++      if (lowMax <= 16 - size) { def(node, alignedLoad()); return true; }
+       // Uncharted: with FEAT_LSE2 (Oryon) LDAPR/LDAPUR at any address inside one 16-byte block is single-copy atomic, so
+       // the natural-alignment check and the helper call go. An access that crosses a 16-byte boundary would raise SIGBUS
+       // (measured on the S25 Ultra); it takes an inline plain load plus an acquire barrier instead, FEX's fallback after it
+@@ -900,6 +907,9 @@
+       return true;
+     }
+     if (m.O.tsoLse2) { // see OP_LOADMEMTSO: STLR/STLUR inside a 16-byte block, else a release barrier and a plain store
++      const auto bits = computeKnownBits(addr, m.M.getDataLayout());
++      const uint64_t lowMax = (~bits.Zero & APInt(64, 15)).getZExtValue();
++      if (lowMax <= 16 - size) { alignedStore(); return true; }
+       auto* fast = newBB("tso_store_lse2");
+       auto* slow = newBB("tso_store_split");
+       auto* done = newBB("tso_store_done");
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -87,7 +87,7 @@
+   // registers to `s` and back, then folds away), then hoist loop invariants. Spin-wait loads are volatile already (quietLoop).
+   const char* o3 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>),"
+                    "cgscc(inline,function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,gvn,dse)),"
+-                   "function(correlated-propagation,reassociate,loop-mssa(licm),gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,"
++                   "function(correlated-propagation,reassociate,loop-mssa(licm,simple-loop-unswitch<nontrivial>),gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,"
+                    "instcombine<no-verify-fixpoint>)";
+   ModulePassManager mpm;
+   const char* o3env = getenv("BBR_O3_PIPELINE"); // experiment: override the O3 pipeline text
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "1-uncharted-experimental-tso1"
++#define BBR_COMPILER_VERSION "2-uncharted-profile-dispatch"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

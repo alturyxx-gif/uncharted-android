@@ -82,16 +82,20 @@ void bbr_unwound(uint64_t *state)
 static struct { uint64_t target; void (*entry)(uint64_t *); } dispatch_cache[64];
 
 extern void *const bbr_units_c[] __attribute__((weak));
-/* The compiler's inline dispatch cache (bb-recomp --dispatch-cache): 4096 entries, each written once, fn before target. */
+/* The compiler's inline dispatch cache: legacy 4096 or an exported entry count. */
 struct dispatch_entry { _Atomic uint64_t target; void (*fn)(uint64_t *); };
 /* defined by the compiled code's table object (bb-recomp --dispatch-cache); weak: absent in other builds */
-extern struct dispatch_entry bbr_dispatch_cache[4096] __attribute__((weak));
+extern struct dispatch_entry bbr_dispatch_cache[] __attribute__((weak));
+extern const uint64_t bbr_dispatch_cache_count __attribute__((weak));
 
 static void fill_inline_cache(uint64_t target, void (*fn)(uint64_t *))
 {
     if (!bbr_dispatch_cache) return;
-    struct dispatch_entry *e = &bbr_dispatch_cache[((target >> 4) ^ (target >> 16)) & 4095];
-    if (atomic_load_explicit(&e->target, memory_order_relaxed)) return; /* written once */
+    const uint64_t count = &bbr_dispatch_cache_count ? bbr_dispatch_cache_count : 4096;
+    struct dispatch_entry *e = &bbr_dispatch_cache[((target >> 4) ^ (target >> 16)) & (count - 1)];
+    uint64_t empty = 0;
+    if (!atomic_compare_exchange_strong_explicit(&e->target, &empty, 1,
+                                                memory_order_relaxed, memory_order_relaxed)) return;
     e->fn = fn;
     atomic_store_explicit(&e->target, target, memory_order_release);
 }
