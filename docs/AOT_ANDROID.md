@@ -91,6 +91,23 @@ The indexed run reduced sampled CPU time by 5.0% relative to the previous AOT ru
 
 Raw profiles, reports and logs: `out/aot-phone-profile/u3-museum-{fex,aot,aot-indexed}/`.
 
+## Further AOT hotspots in the indexed museum profile
+
+The complete symbol report for the 68,641-sample indexed run groups 20,461 samples (29.8%) in the compiled guest library, 30,024 (43.7%) in the renderer, 4,659 (6.8%) in the runtime and 4,533 (6.6%) in Turnip. The following targets are supported by the profile and by inspecting the generated ARM64 instructions.
+
+| Target | Samples | Share of whole process | Source evidence and next change |
+|---|---:|---:|---|
+| AOT runtime dispatch `Run` | 690 | 1.01% | The compiled dispatcher helpers have the state pointer already but previously called `Current` via Android dynamic TLS. Commit fcd6e624 directly recovers the owning thread using the state at offset zero, verified by QEMU and cross-building. Physical-device measurement remains pending. |
+| Dynamic TLS resolver (all callers) | 746 | 1.09% | The profile identifies the linker resolver; some use also comes from runtime fibers and other host facilities. Measure the change above before attempting further TLS optimizations; the entire 746 samples cannot be attributed to AOT dispatch. |
+| Host bridge (AotIsHost, AotCallHost, aot_arm64_call_host, bb_call_host) | 794 | 1.16% | The veneer registry is checked twice per host transition and the generic bridge marshals eight integer, eight floating and eight stack host arguments. A unified checked host lookup and bridge specialization based on known signatures could cut work; must preserve variadics, stack arguments, callbacks, fiber switches and return values. |
+| Remaining indirect lookup | 470 | 0.68% | The existing compiler emits a 4,096-slot direct-mapped inline cache. Entries are published once, so colliding targets use the runtime index for the process lifetime. Profile-guided initial population, more slots or associative cache lookup merit a controlled compiler experiment. Preserve release/acquire publication. |
+| Hot guest unit `bbrc_e8f130` | 725 job-worker samples | 1.06% | Host offsets 0x7a7e050–0x7a7e08c show a tight 8-byte-stride search loop with per-iteration 16-byte boundary checks before LDAPR. Investigate guarded loop versioning or proven alignment in LLVM, retaining the split access fallback for unaligned guest memory. |
+| Hot guest unit `bbrc_12e8a20` | 485 job-worker samples | 0.71% | At 0x9b9df20–0x9b9df7c the compiled prologue reserves 288 bytes, saves host callee-saved registers, checks the dirty byte, loads image base and reloads guest state. This supports investigating a more complete register-call ABI, targeted interprocedural liveness, and profile-guided cross-shard inlining. |
+
+The compiler currently emits LLVM modules grouped into address-ordered shards, each optimized at O3 before native object emission. Cross-shard calls cannot benefit from current module-local inlining. Prioritize a bounded hot-call clustering or ThinLTO experiment after measuring call edges. Check generated text size, spill instructions and instruction counts alongside CPU time. Avoid removing memory-ordering safeguards based only on their frequency; compare differential instruction tests, the TSO litmus test, and game behavior.
+
+Full symbol CSV and sampled instruction addresses are in `out/aot-phone-profile/u3-museum-aot-indexed/`. The remaining renderer samples are outside these CPU-backend optimizations.
+
 ## Remaining validation
 
 - Extended Android gameplay validation for audio, graphics, guest fibers, saves, lifecycle, progression and game switching. Initial gameplay is verified for the three titles above.
