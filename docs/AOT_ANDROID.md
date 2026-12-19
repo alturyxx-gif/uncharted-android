@@ -1,6 +1,6 @@
 # Android AOT development workflow
 
-The experimental Android backend uses the same AOT dispatcher and guest state as the PC prototype. It reuses the port's ARM64 veneer registry and AAPCS64 host-call stub, routes host-to-guest calls through AOT, and retains FEX's CPUID model for development. `BB_CPU=aot` skips FEX translation and cache generation. The default FEX execution path is still available. The AOT backend is strict and stops on missing code or incompatible unit bytes. The collection menu and the U1 opening level have executed on the Galaxy S25 Ultra. Full gameplay compatibility remains under evaluation.
+The experimental Android backend uses the same AOT dispatcher and guest state as the PC prototype. It reuses the port's ARM64 veneer registry and AAPCS64 host-call stub, routes host-to-guest calls through AOT, and retains FEX's CPUID model for development. `BB_CPU=aot` skips FEX translation and cache generation. The default FEX execution path is still available. The AOT backend is strict and stops on missing code or incompatible unit bytes. The collection menu and initial gameplay of all three games have executed on the Galaxy S25 Ultra. Full gameplay compatibility remains under evaluation.
 
 Packages target CUSA02320 update 1.02 at 960x540 or 1280x720 internal resolution, with the Snapdragon 8 Elite/Oryon feature set and scalar x86 TSO lowering. The launcher checks the game, resolution, original linked image, patch and compiled library SHA-256, and the runtime checks the CPU features, ABI and every unit's live bytes. Imported packages are stored read-only in the development app's private storage. The Android loader and launcher are distributed without converted game binaries.
 
@@ -58,9 +58,28 @@ On the physical test device, the synthetic directory can be copied into an isola
 
 On the Galaxy S25 Ultra (SM-S938U), the isolated development APK ran the synthetic ARM64 differential fixture in both FEX and AOT modes. Both produced all 136 native-x86 reference outputs, and both passed SysV and Microsoft x64 host arguments, nested callbacks and per-thread TLS. The games were compiled for Snapdragon 8 Elite at 1280x720. Offline verification passed for U1 (28,649 units), U2 (42,451 units) and U3 (57,504 units), with no reported unsupported instruction traps. The actual U1 library loaded with all 28,649 live unit hashes matching and no fallback. The first one-minute loaded gameplay capture averaged 52.45 FPS with a 60 FPS cap; battery temperature rose from 33.2°C to 35.5°C. Initial FEX runs occurred at higher temperature and one ran with its cache disabled; they are diagnostic captures. No controlled comparative performance conclusion is established.
 
+## Galaxy S25 Ultra gameplay measurements (2026-12-18)
+
+CUSA02320 1.02, 960x540 internal rendering, 30 FPS cap, FSR 3.1 and sharpening off, frame generation off, bundled Turnip 26.2.5. Each capture started after the user confirmed the checkpoint had loaded and lasted 60 seconds with no camera input from the test harness. CPU utilization is process user plus system time from /proc/PID/stat across the first and last 5-second samples (100% = one logical CPU). Slowest frame is the maximum of twelve logged five-second windows. PSS is Android dumpsys meminfo at the end of each capture. Battery temperature is the reported battery sensor. Warm FEX runs mapped persistent caches before gameplay. These are single samples, with small thermal differences and manually selected checkpoints, so variance and CPU/GPU frame-time breakdown remain unmeasured.
+
+| Game | Mode | Native FPS | CPU usage | Slowest frame (ms) | End PSS (MiB) | Battery °C start → end | Presentation drops |
+|---|---|---:|---:|---:|---:|---|---:|
+| U1 opening boat | AOT | 30.0 | 227.4% | 36.2 | 4107 | 38.2 → 38.6 | 0 |
+| U1 opening boat | FEX warm | 30.0 | 227.3% | 34.5 | 4453 | 38.8 → 38.9 | 0 |
+| U2 opening train | AOT | 30.0 | 156.6% | 35.0 | 2989 | 32.3 → 32.7 | 0 |
+| U2 opening train | FEX warm | 30.0 | 157.0% | 35.0 | 3362 | 34.4 → 34.8 | 0 |
+| U3 initial gameplay | AOT | 30.0 | 263.4% | 36.2 | 3430 | 35.8 → 36.4 | 0 |
+| U3 initial gameplay | FEX warm | 30.0 | 269.1% | 34.4 | 4065 | 36.1 → 36.5 | 0 |
+
+All three AOT libraries passed live unit validation, with 28,650 U1 units, 42,452 U2 units and 57,505 U3 units. Strict execution used no FEX translation fallback. All three sustained the cap. U1 and U2 process CPU usage were effectively equal across modes. U3 measured about 2.1% lower CPU usage in AOT, within the uncertainty of a single run. End-of-run PSS was lower in AOT in all three captures. The 60 FPS trials had substantially different thermal conditions and occasional dropped presentation frames in both backends; they cannot establish a performance advantage.
+
+The dark water in U1 at 960x540 was reproduced in the older profiler APK (revision d5921dacfc93) at guest image base 0x400000, and in current FEX and AOT at 0x12000000. Current FEX at 640x360 rendered brighter water correctly. This resolution-dependent rendering defect predates AOT, and the user elected to defer it. The separate PC explosion ring remains uninvestigated on Android.
+
+Raw local captures: `out/aot-phone-smoke/`, prefixes `u1-540p30-aot`, `u1-540p30-fex-warm`, `u2-540p30-aot-retry`, `u2-540p30-fex-warm`, `u3-540p30-aot`, and `u3-540p30-fex-warm`. Water reference screenshots and logs are under `out/aot-phone-smoke/water/`. The local compiled packages are under `out/aot-arm64/u{1,2,3}/android-540p/`; generated game code remains outside source control.
+
 ## Remaining validation
 
-- Android device execution, including ELF loading, actual host callbacks and fibers, audio, graphics, save/load and collection-menu transitions.
+- Extended Android gameplay validation for audio, graphics, guest fibers, saves, lifecycle, progression and game switching. Initial gameplay is verified for the three titles above.
 - Compare against warm-cache FEX, with the same game checkpoint, settings, fixed camera, controller input policy, resolution, temperature and measurement window. Capture at least one minute of the loaded level per mode before extended gameplay.
 - Full instruction, memory ordering, fault recovery and long-run behavior, including renderer page tracking under ARM64 AOT. Native-PC testing does not establish ARM64 compatibility.
 - Safe AOT/FEX fallback or separate missing-target collection. `aot-misses-<game>.log` records missing targets, and the compiler accepts them as extra entries for later builds. No live register-state transfer to FEX is attempted yet.
