@@ -28,6 +28,7 @@ nice -n 10 stdbuf -oL -eL "$recomp" --elf "$elf" --boot "$input" --prx-dir "$prx
 verify_args=()
 package_args=()
 if [[ -n ${BBR_HOT_FUNCS:-} ]]; then package_args+=(--hot-functions "$BBR_HOT_FUNCS"); fi
+if [[ ${BBR_TSO_LOOP_CHECKS:-0} == 1 ]]; then package_args+=(--tso-loop-checks); fi
 if [[ -n ${BB_ANDROID_LOADER:-} ]]; then verify_args+=(--loader "$BB_ANDROID_LOADER"); fi
 python3 "$here/verify_android_aot.py" --library "$lib" --compiler-input "$input" --dump "$output/dump" \
     --report "$output/work/verification.json" "${verify_args[@]}"

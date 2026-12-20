@@ -153,50 +153,6 @@
  Value* Lower::dispatchCacheFn(Value* target, BasicBlock*& miss) {
    auto* entryTy = StructType::get(C, {I64, Ptr});
    if (!m.dispatchCacheVar) {
---- a/src/lower_ops.cpp
-+++ b/src/lower_ops.cpp
-@@ -5,6 +5,8 @@
- // zero-extends; 8/16-bit ops run as 32-bit ops); FPR values are <2 x i64>.
- #include "lower_impl.h"
- #include <llvm/IR/MDBuilder.h>
-+#include <llvm/Analysis/ValueTracking.h>
-+#include <llvm/Support/KnownBits.h>
- 
- using namespace llvm;
- 
-@@ -831,6 +833,11 @@
-       return true;
-     }
-     if (m.O.tsoLse2) {
-+      // Proven alignment or known low bits can eliminate the split-access
-+      // check without weakening the ordering of any guest memory operation.
-+      const auto bits = computeKnownBits(addr, m.M.getDataLayout());
-+      const uint64_t lowMax = (~bits.Zero & APInt(64, 15)).getZExtValue();
-+      if (lowMax <= 16 - size) { def(node, alignedLoad()); return true; }
-       // Uncharted: with FEAT_LSE2 (Oryon) LDAPR/LDAPUR at any address inside one 16-byte block is single-copy atomic, so
-       // the natural-alignment check and the helper call go. An access that crosses a 16-byte boundary would raise SIGBUS
-       // (measured on the S25 Ultra); it takes an inline plain load plus an acquire barrier instead, FEX's fallback after it
-@@ -900,6 +907,9 @@
-       return true;
-     }
-     if (m.O.tsoLse2) { // see OP_LOADMEMTSO: STLR/STLUR inside a 16-byte block, else a release barrier and a plain store
-+      const auto bits = computeKnownBits(addr, m.M.getDataLayout());
-+      const uint64_t lowMax = (~bits.Zero & APInt(64, 15)).getZExtValue();
-+      if (lowMax <= 16 - size) { alignedStore(); return true; }
-       auto* fast = newBB("tso_store_lse2");
-       auto* slow = newBB("tso_store_split");
-       auto* done = newBB("tso_store_done");
---- a/src/codegen.cpp
-+++ b/src/codegen.cpp
-@@ -87,7 +87,7 @@
-   // registers to `s` and back, then folds away), then hoist loop invariants. Spin-wait loads are volatile already (quietLoop).
-   const char* o3 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>),"
-                    "cgscc(inline,function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,gvn,dse)),"
--                   "function(correlated-propagation,reassociate,loop-mssa(licm),gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,"
-+                   "function(correlated-propagation,reassociate,loop-mssa(licm,simple-loop-unswitch<nontrivial>),gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,"
-                    "instcombine<no-verify-fixpoint>)";
-   ModulePassManager mpm;
-   const char* o3env = getenv("BBR_O3_PIPELINE"); // experiment: override the O3 pipeline text
 --- a/src/version.h
 +++ b/src/version.h
 @@ -9,5 +9,5 @@
@@ -204,5 +160,5 @@
  // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
  // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
 -#define BBR_COMPILER_VERSION "1-uncharted-experimental-tso1"
-+#define BBR_COMPILER_VERSION "2-uncharted-profile-dispatch"
++#define BBR_COMPILER_VERSION "3-uncharted-dispatch-cache"
  constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

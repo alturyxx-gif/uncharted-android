@@ -39,6 +39,7 @@ DECLARE(loop_integer);
 DECLARE(loop_flags);
 DECLARE(loop_simd);
 DECLARE(loop_memory);
+DECLARE(loop_stride);
 DECLARE(loop_atomic);
 DECLARE(loop_direct);
 DECLARE(loop_indirect);
@@ -68,8 +69,14 @@ static int bench(void)
     // Looping kernels: one guest call runs the workload many times, so the result is
     // the translated code's own cost per iteration (median of 5 timed calls).
     static uint8_t buffer[64] = {0x23, 0x45};
+    static _Alignas(16) uint8_t stride_buffer[2000000 * 8 + 16];
+    const char *offset_env = getenv("AOT_STRIDE_OFFSET");
+    const unsigned stride_offset = offset_env ? (unsigned)strtoul(offset_env, NULL, 10) & 15 : 0;
     uint64_t lanes[2] = {1, 2}, addend[2] = {3, 4};
     const char *only = getenv("AOT_LOOP_ONLY"); /* time just this loop kernel (for hardware-counter runs) */
+    if (!only || !strcmp(only, "stride")) {
+        for (size_t i = 0; i < sizeof(stride_buffer); ++i) stride_buffer[i] = (uint8_t)(i * 13 + 5);
+    }
 #define LOOP(name, b, c) \
     if (!only || !strcmp(only, #name)) do { \
         const uint64_t n = 2000000; \
@@ -90,6 +97,7 @@ static int bench(void)
     LOOP(flags, 12345, 0x9e3779b97f4a7c15);
     LOOP(simd, (uintptr_t)lanes, (uintptr_t)addend);
     LOOP(memory, (uintptr_t)buffer, 5);
+    LOOP(stride, (uintptr_t)(stride_buffer + stride_offset), 0);
     LOOP(atomic, (uintptr_t)&atomic_word, 3);
     LOOP(direct, 12345, 0);
     LOOP(indirect, 12345, 0);
@@ -169,15 +177,18 @@ int main(int argc, char **argv)
         const uint64_t l_flags = CALL(loop_flags, n, a, b);
         const uint64_t l_simd = CALL(loop_simd, n, (uintptr_t)lv, (uintptr_t)rv);
         const uint64_t l_memory = CALL(loop_memory, n, (uintptr_t)buf64, b);
+        _Alignas(16) uint8_t stride_bytes[96];
+        for (unsigned j = 0; j < sizeof(stride_bytes); ++j) stride_bytes[j] = (uint8_t)(a >> (j % 8 * 8)) ^ (uint8_t)j;
+        const uint64_t l_stride = CALL(loop_stride, n, (uintptr_t)(stride_bytes + i % 16), 0);
         const uint64_t l_atomic = CALL(loop_atomic, n, (uintptr_t)&aw, b);
         const uint64_t l_direct = CALL(loop_direct, n, a, 0);
         const uint64_t l_indirect = CALL(loop_indirect, n, a, 0);
         uint64_t digest = 0;
         for (unsigned j = 0; j < sizeof(buf64); ++j) digest = digest * 131 + buf64[j];
         printf("loop %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64
-               " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
+               " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
                l_integer, l_flags, l_simd, lv[0], lv[1], l_memory, digest, l_atomic, aw,
-               l_direct, l_indirect);
+               l_direct, l_indirect, l_stride);
     }
 #ifdef AOT_REFERENCE
     if (getenv("AOT_DIRTY_UNIT")) fprintf(stderr, "dirty entries: %" PRIu64 "\n", dirty_entries);

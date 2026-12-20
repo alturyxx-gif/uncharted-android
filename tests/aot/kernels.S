@@ -131,6 +131,18 @@ function aot_loop_memory
     ret
 end aot_loop_memory
 
+// Affine 8-byte stride: aligned inputs can avoid the LSE2 split guard.
+function aot_loop_stride
+    xor %eax,%eax
+    test %rdi,%rdi
+    jz 2f
+1:  add (%rsi),%rax
+    add $8,%rsi
+    dec %rdi
+    jnz 1b
+2:  ret
+end aot_loop_stride
+
 function aot_loop_atomic
     xor %eax,%eax
 1:  mov %rdx,%rcx

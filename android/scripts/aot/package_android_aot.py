@@ -27,6 +27,7 @@ def main():
     p.add_argument('--prx-dir', type=Path, required=True)
     p.add_argument('--compiler', type=Path, required=True)
     p.add_argument('--hot-functions', type=Path, help='Optional sampled guest unit list used to cluster compilation shards')
+    p.add_argument('--tso-loop-checks', action='store_true', help='Record use of the experimental TSO loop pass')
     p.add_argument('--library', type=Path, required=True)
     p.add_argument('--compile-log', type=Path, required=True)
     p.add_argument('--verification', type=Path, required=True, help='Report from verify_android_aot.py')
@@ -47,7 +48,7 @@ def main():
     input_sha = digest(a.compiler_input)
     if (verification.get('passed') is not True or verification.get('abi') != 2 or
             verification.get('library_sha256') != library_sha or verification.get('compiler_input_sha256') != input_sha or
-            not verification.get('units')):
+            not verification.get('units') or verification.get('function_errors') != []):
         p.error('the library and compiler input must match a passing verification report')
     manifest = {
         'format': 1, 'runtime_abi': 2, 'game': a.game, 'title_id': 'CUSA02320', 'version': '1.02',
@@ -65,6 +66,8 @@ def main():
     if a.hot_functions is not None:
         manifest['hot_functions_sha256'] = digest(a.hot_functions)
         manifest['compiler_options'].append('profile-guided-shard-cluster')
+    if a.tso_loop_checks:
+        manifest['compiler_options'].append('BBR_TSO_LOOP_CHECKS=1')
     a.output.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=a.output.name + '.', suffix='.partial', dir=a.output.parent)
     os.close(fd)

@@ -43,7 +43,7 @@ def test_android_aot_package(tmp_path, valid, resolution):
     log.write_text('units 1 (lift failures 0)\nunits with bbr_trap (unsupported ops): 0 (0.00%)\nBBR-DONE 0\n')
     out = tmp_path / 'package.zip'
     verification = tmp_path / 'verification.json'
-    verification.write_text(json.dumps({'passed': True, 'abi': 2, 'flags': '0x73', 'units': 1,
+    verification.write_text(json.dumps({'passed': True, 'abi': 2, 'flags': '0x73', 'units': 1, 'function_errors': [],
         'library_sha256': hashlib.sha256(library.read_bytes()).hexdigest(),
         'compiler_input_sha256': hashlib.sha256(files['compiler-input'].read_bytes()).hexdigest()}))
     args = [sys.executable, str(SCRIPT), '--game', 'u2', '--resolution', resolution]

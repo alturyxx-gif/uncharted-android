@@ -1,0 +1,129 @@
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -4,6 +4,11 @@
+ 
+ #include <cstdlib>
+ #include <llvm/Analysis/CGSCCPassManager.h>
++#include <llvm/Analysis/LoopInfo.h>
++#include <llvm/Analysis/ScalarEvolution.h>
++#include <llvm/Analysis/ScalarEvolutionExpressions.h>
++#include <llvm/IR/IRBuilder.h>
++#include <llvm/Transforms/Utils/ScalarEvolutionExpander.h>
+ #include <llvm/Analysis/LoopAnalysisManager.h>
+ #include <llvm/IR/LegacyPassManager.h>
+ #include <llvm/IR/Module.h>
+@@ -73,9 +78,63 @@
+   m.setDataLayout(tm.createDataLayout());
+ }
+ 
++// Rewrite split guards for affine guest addresses using only invariants
++// proved by ScalarEvolution. For a stride divisible by 16, the address's
++// low four bits never change. For a natural-alignment stride, a preheader
++// natural-alignment condition is sufficient to select the fast loop.
++struct TsoLoopChecks : PassInfoMixin<TsoLoopChecks> {
++  PreservedAnalyses run(Function& f, FunctionAnalysisManager& fam) {
++    auto& loops = fam.getResult<LoopAnalysis>(f);
++    auto& se = fam.getResult<ScalarEvolutionAnalysis>(f);
++    SCEVExpander expander(se, "bbr.tso");
++    bool changed = false;
++    for (auto& bb : f) {
++      auto* branch = dyn_cast<CondBrInst>(bb.getTerminator());
++      if (!branch || !branch->getMetadata("bbr.tso.split")) continue;
++      auto* compare = dyn_cast<ICmpInst>(branch->getCondition());
++      if (!compare || compare->getPredicate() != ICmpInst::ICMP_UGT) continue;
++      auto* limit = dyn_cast<ConstantInt>(compare->getOperand(1));
++      auto* mask = dyn_cast<BinaryOperator>(compare->getOperand(0));
++      if (!limit || !mask || mask->getOpcode() != Instruction::And) continue;
++      auto* low = dyn_cast<ConstantInt>(mask->getOperand(1));
++      if (!low || low->getZExtValue() != 15) continue;
++      const uint64_t size = 16 - limit->getZExtValue();
++      if (size != 2 && size != 4 && size != 8) continue;
++      Loop* loop = loops.getLoopFor(&bb);
++      if (!loop || !loop->getLoopPreheader()) continue;
++      Value* address = mask->getOperand(0);
++      const auto* recurrence = dyn_cast<SCEVAddRecExpr>(se.getSCEV(address));
++      if (!recurrence || recurrence->getLoop() != loop || !recurrence->isAffine()) continue;
++      const auto* step = dyn_cast<SCEVConstant>(recurrence->getStepRecurrence(se).getPointer());
++      if (!step || (step->getAPInt().getZExtValue() & (size - 1))) continue;
++      Instruction* insert = loop->getLoopPreheader()->getTerminator();
++      if (!expander.isSafeToExpandAt(recurrence->getStart(), insert)) continue;
++      Value* start = expander.expandCodeFor(recurrence->getStart(), address->getType(), insert);
++      IRBuilder<> pre(insert);
++      if (!(step->getAPInt().getZExtValue() & 15)) {
++        Value* invariant = pre.CreateICmpUGT(pre.CreateAnd(start, 15), limit);
++        branch->setCondition(invariant);
++      } else {
++        Value* unaligned = pre.CreateICmpNE(pre.CreateAnd(start, size - 1), ConstantInt::get(address->getType(), 0));
++        IRBuilder<> at(branch);
++        branch->setCondition(at.CreateAnd(unaligned, compare));
++      }
++      branch->setMetadata("bbr.tso.split", nullptr);
++      changed = true;
++    }
++    return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
++  }
++};
++
+ void optimizeModule(Module& m, TargetMachine& tm, int level) {
+   if (level <= 0) return;
+   PassBuilder pb(&tm);
++  pb.registerPipelineParsingCallback(
++      [](StringRef name, FunctionPassManager& fpm, ArrayRef<PassBuilder::PipelineElement>) {
++        if (name != "bbr-tso-loop-checks") return false;
++        fpm.addPass(TsoLoopChecks());
++        return true;
++      });
+   LoopAnalysisManager lam; FunctionAnalysisManager fam; CGSCCAnalysisManager cgam; ModuleAnalysisManager mam;
+   pb.registerModuleAnalyses(mam); pb.registerCGSCCAnalyses(cgam); pb.registerFunctionAnalyses(fam);
+   pb.registerLoopAnalyses(lam); pb.crossRegisterProxies(lam, fam, cgam, mam);
+@@ -89,6 +148,12 @@
+                    "cgscc(inline,function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,gvn,dse)),"
+                    "function(correlated-propagation,reassociate,loop-mssa(licm),gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,"
+                    "instcombine<no-verify-fixpoint>)";
++  const char* loopChecks = getenv("BBR_TSO_LOOP_CHECKS");
++  if (loopChecks && *loopChecks == '1') {
++    o3 = "function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>),"
++         "cgscc(inline,function(sroa<modify-cfg>,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,gvn,dse)),"
++         "function(correlated-propagation,reassociate,loop-simplify,lcssa,bbr-tso-loop-checks,loop-mssa(licm,simple-loop-unswitch<nontrivial>),gvn,dse,instcombine<no-verify-fixpoint>,simplifycfg,adce,instcombine<no-verify-fixpoint>)";
++  }
+   ModulePassManager mpm;
+   const char* o3env = getenv("BBR_O3_PIPELINE"); // experiment: override the O3 pipeline text
+   if (auto e = pb.parsePassPipeline(mpm, level == 1 ? o1 : level == 2 ? o2 : (o3env && *o3env ? o3env : o3))) {
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -824,6 +824,8 @@
+     KeyHash& h = globalKey;
+     h.str(BBR_COMPILER_VERSION); h.u64(img.base); h.u64(imageHash); h.u64(img.file.size());
+     h.u64(opt.target.aarch64); h.u64(opt.target.opt); h.str(opt.target.cpu); h.str(opt.target.features);
++    // Separate resumable objects generated with the experimental pipeline.
++    if (const char* checks = getenv("BBR_TSO_LOOP_CHECKS")) h.u64(*checks == '1'); else h.u64(0);
+     h.u64(opt.storeFlagsAtCalls | opt.calleeSaved << 1 | opt.dirtyCheck << 2 | opt.resumeEntries << 3 | (uint64_t)opt.dispatchCache << 4 | (uint64_t)opt.regCalls << 5); h.u64((uint64_t)opt.granular);
+     for (auto& r : opt.abiUnsafe) { h.u64(r.first); h.u64(r.second); }
+     h.u64(liftOpt.multiblock | liftOpt.tso << 1 | liftOpt.gapUnits << 2 | liftOpt.switchTables << 3 | liftOpt.passes << 4 | liftOpt.validate << 5 | liftOpt.granularAll << 6 | liftOpt.scalarTsoOnly << 7); h.str(liftOpt.host); h.u64(liftOpt.maxInst);
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -840,6 +840,7 @@
+       auto* done = newBB("tso_load_done");
+       auto* br = B.CreateCondBr(B.CreateICmpUGT(B.CreateAnd(addr, c64(15)), c64(16 - size)), slow, fast);
+       br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1, 2000));
++      br->setMetadata("bbr.tso.split", MDNode::get(C, {}));
+       B.SetInsertPoint(fast);
+       Value* a = alignedLoad();
+       B.CreateBr(done);
+@@ -905,6 +906,7 @@
+       auto* done = newBB("tso_store_done");
+       auto* br = B.CreateCondBr(B.CreateICmpUGT(B.CreateAnd(addr, c64(15)), c64(16 - size)), slow, fast);
+       br->setMetadata(LLVMContext::MD_prof, MDBuilder(C).createBranchWeights(1, 2000));
++      br->setMetadata("bbr.tso.split", MDNode::get(C, {}));
+       B.SetInsertPoint(fast);
+       alignedStore();
+       B.CreateBr(done);
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "4-uncharted-cross-shard-calls"
++#define BBR_COMPILER_VERSION "5-uncharted-loop-experiment"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

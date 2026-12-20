@@ -91,6 +91,38 @@ The indexed run reduced sampled CPU time by 5.0% relative to the previous AOT ru
 
 Raw profiles, reports and logs: `out/aot-phone-profile/u3-museum-{fex,aot,aot-indexed}/`.
 
+## Detailed U3 museum comparison, December 20
+
+The optimized runtime (74b3f883) with the previously validated 540p library completed one AOT and two warm-cache FEX captures in the museum. All used detailed profiling, 30 FPS, 960x540, the same scene, and 500 Hz CPU-clock sampling. Each recorded zero lost samples.
+
+| Metric | AOT | FEX 1 | FEX 2 |
+|---|---:|---:|---:|
+| Average FPS | 30.03 | 30.04 | 30.04 |
+| 1% low FPS | 26.97 | 26.23 | 26.65 |
+| P99 frame interval (ms) | 34.54 | 34.93 | 34.60 |
+| GPU busy (ms/frame) | 21.74 | 21.80 | 21.81 |
+| Sampled CPU time (s) | 115.82 | 119.74 | 120.77 |
+| Process CPU utilization (one core = 100%) | 223.6% | 224.1% | 227.5% |
+| Mean device battery discharge (W) | 4.52 | 4.94 | 4.73 |
+| Peak sampled PSS (MiB) | 4079 | 4214 | 4451 |
+| Battery C start/end | 29.3/30.6 | 30.7/31.5 | 30.4/31.3 |
+| Peak CPU sensor C start/end | 59.4/61.0 | 60.2/63.7 | 63.7/62.1 |
+| Peak GPU sensor C start/end | 49.0/51.3 | 50.9/53.6 | 50.2/52.1 |
+
+AOT used 3.7% less sampled CPU time and 6.5% less mean device discharge power than the mean of the two FEX runs. Process CPU time shows a smaller difference. Temperature and single AOT sample limit the conclusion. The GPU had about 11.5 ms idle per frame in all runs. Raw profiles are in `out/aot-phone-profile/u3-museum-{aot-full,fex-full,fex-full-repeat}/`.
+
+The experimental profile-clustered library failed strict execution at 0xda83e8 and subsequently 0xda7e66. Both offsets are valid call-return sites in the dumped guest image. The initial disassembly incorrectly used offsets into the BBPROBE5 container, which contains a header and relocation tables before the mapped image. The actual fault was an unsorted `bbr_funcs` table: profile clustering reordered the compiler work list, and table emission used that order even though the runtime uses a binary search. The failed library has 38 descending function records, while both baseline and cache-only libraries have zero. The compiler now sorts the emitted function records and the verifier/runtime reject unsorted or inconsistent tables. Hashing the 1,908 sampled compiled function entries with the actual dispatch hash gives 738 entries sharing a bucket at 4,096 slots versus 216 at 16,384 slots. This is a collision estimate from sampled code addresses; indirect call-target frequency requires separate measurement.
+
+## CPU efficiency experiments
+
+The runtime now caches the active emulated fiber's bounds until `aot_context_set` replaces the context and forwards full, validated stack argument ranges directly to resolved host bridges. The fallback still copies and zero-pads short ranges. The native-host benchmark repeats a 16-argument SysV call within guest code, with and without a nested guest callback. Five rounds of five 100,000-call measurements on the S25 show median 18.582 → 16.480 ns/call for the plain call and 111.517 → 107.746 ns/call for the nested case. These synthetic timings include the guest call loop, host dispatch and native call. The fiber bounds cache avoids repeated dynamic TLS lookups even for guest stack changes within a fiber.
+
+The compiler now avoids duplicate caller dirty checks for direct calls across LLVM modules and skips reloading RAX, RSP and XMM0 after a register-result call. The clustered direct-call fixture moves the callee into the same module and emits an inlined clean path; the dirty path still calls the callee. The five-round medians were 1.838 ns/iteration without grouping and 1.768 ns with grouping, with appreciable clock/run variance. A separate old-versus-new fixture comparison measured direct 1.745 → 1.836 ns and indirect 2.803 → 2.826 ns, so there is no demonstrated speedup from the cross-shard change alone. Static metrics for the full game library and a controlled museum profile are needed.
+
+The opt-in TSO loop pass versioned the aligned path of `bbrc_e8f130`: the baseline search loop has `and`, `cmp`, `b.hi` before `ldapr` every iteration; an aligned fast loop now uses `ldapr` directly after a one-time `tst` before entering. The unaligned loop retains the original check and barrier fallback. In an affine eight-byte-stride synthetic kernel with initialized memory, median time was 0.504 → 0.323 ns at offset 0, 0.505 → 0.374 ns at offset 8, 0.812 → 0.832 ns at offset 1, and 0.823 → 0.830 ns at offset 12. All 136 native output records matched Android FEX and both AOT variants, including aligned and unaligned inputs. Ordered-memory litmus passed one million publications and two million atomic increments at offsets 0, 4 and 12. Both compiler instruction-suite modes reported 1,754 passes, 6 existing failures, 192 unsupported and 53 skipped (plus separate x87 80-bit results).
+
+Raw data: `out/aot-cpu-efficiency/`. The tests cover synthetic kernels and representative game disassembly. The changes have not yet established a full-game speedup.
+
 ## Further AOT hotspots in the indexed museum profile
 
 The complete symbol report for the 68,641-sample indexed run groups 20,461 samples (29.8%) in the compiled guest library, 30,024 (43.7%) in the renderer, 4,659 (6.8%) in the runtime and 4,533 (6.6%) in Turnip. The following targets are supported by the profile and by inspecting the generated ARM64 instructions.

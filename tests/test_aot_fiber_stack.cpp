@@ -33,6 +33,12 @@ static AotHostResult capture_call(uint64_t, const uint64_t *, const uint64_t (*)
     std::memcpy(captured, stack, sizeof(captured));
     return {42, 0, 0, 0};
 }
+static const uint64_t* captured_pointer;
+static AotHostResult capture_resolved(const void*, const uint64_t*, const uint64_t (*)[2], const uint64_t* stack) {
+    captured_pointer = stack;
+    return capture_call(0, nullptr, nullptr, stack);
+}
+static unsigned sixteen_words(const void*) { return 16; }
 static void ABI unused_entry(uint64_t, uint64_t) { std::abort(); }
 
 int main() {
@@ -79,18 +85,37 @@ int main() {
     HostCall(&t.s, 0x2000, &t);
     for (unsigned i = 0; i < 16; ++i) assert(captured[i] == i + 100);
     assert(t.s.rip == 0x1234 && t.s.gregs[RAX] == 42);
+    E.hooks.call_resolved = capture_resolved;
+    E.hooks.stack_words = sixteen_words;
+    t.s.gregs[RSP] = fiber_top - 256;
+    HostCall(&t.s, 0x2000, &t, &t);
+    assert(captured_pointer == words + 1);
+    assert(t.fiber_bounds_valid && t.fiber_top == fiber_top);
 
     // The final two stack words contain the return address and only one argument.
     t.s.gregs[RSP] = fiber_top - 16;
     words = reinterpret_cast<uint64_t*>(t.s.gregs[RSP]);
     words[0] = 0x5678;
     words[1] = 99;
-    HostCall(&t.s, 0x2000, &t);
+    HostCall(&t.s, 0x2000, &t, &t);
+    assert(captured_pointer != words + 1);
     assert(captured[0] == 99);
     for (unsigned i = 1; i < 16; ++i) assert(captured[i] == 0);
 
     assert(switch_to(other, 0, nullptr) == 0);
     assert(runtime_fiber_stack_top(context.gpr[GUEST_RSP]) == other_top);
+    t_self = &t;
+    t.in_host = 1;
+    assert(aot_context_set(&context) && !t.fiber_bounds_valid);
+    t_self = nullptr;
+    t.in_host = t.replaced = 0;
+    t.s.gregs[RSP] = other_top - 256;
+    words = reinterpret_cast<uint64_t*>(t.s.gregs[RSP]);
+    words[0] = 0x9abc;
+    for (unsigned i = 0; i < 16; ++i) words[i + 1] = 300 + i;
+    HostCall(&t.s, 0x2000, &t, &t);
+    assert(captured_pointer == words + 1 && t.fiber_top == other_top);
+    for (unsigned i = 0; i < 16; ++i) assert(captured[i] == 300 + i);
     assert(runtime_fiber_stack_top(fiber_top - 16) == 0);
     assert(leave(42, nullptr) == 0);
     assert(result == 42);
@@ -106,6 +131,14 @@ int main() {
     const UnitEntry units[] = {{0x1000, nullptr}, {0x11010, nullptr}};
     void* bodies[] = {reinterpret_cast<void*>(0x10000), reinterpret_cast<void*>(0x20000)};
     E.units = units; E.bodies = bodies; E.count = 2;
+    const GranRec sorted_functions[] = {{0x1000, 0x1010, 0, 1}, {0x11010, 0x11020, 1, 1}};
+    const GranRec clustered_functions[] = {sorted_functions[1], sorted_functions[0]};
+    E.nfuncs = 2;
+    E.funcs = sorted_functions;
+    assert(CheckFunctionTable());
+    E.funcs = clustered_functions;
+    assert(!CheckFunctionTable());
+    E.funcs = sorted_functions;
     BuildLookup();
     assert(Find(units[0].vaddr) == &units[0]);
     assert(Find(units[1].vaddr) == &units[1]);

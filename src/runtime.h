@@ -133,6 +133,7 @@ uintptr_t runtime_fiber_resolve(const char *name);
 int runtime_fiber_describe(char *out, size_t size, uint64_t rsp);
 /* Upper bound of the currently active fiber's own stack, if rsp belongs to it. */
 uint64_t runtime_fiber_stack_top(uint64_t rsp);
+uint64_t runtime_fiber_stack_bounds(uint64_t *bottom);
 void runtime_fiber_report(void);
 /* g2-arm64: the stall report: every fiber the game initialized, the suspended ones with the
  * registers and stack they wait with (ARM64 builds; nothing elsewhere). */

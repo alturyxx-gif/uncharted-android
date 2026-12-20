@@ -1,0 +1,93 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -956,7 +956,18 @@
+       LLVMContext ctx;
+       auto mod = std::make_unique<Module>("bbr_shard_" + std::to_string(k), ctx);
+       setModuleTarget(*mod, *tm);
+-      UnitLowerer ul(ctx, *mod, lo);
++      // Only a definition in this LLVM module can be inlined. External calls
++      // already check their dirty flag on entry; duplicating the call path
++      // and guest-state reloads in the caller cannot help the optimizer.
++      auto shardLower = lo;
++      std::set<size_t> localFunctions(todo.begin() + bound[k], todo.begin() + bound[k + 1]);
++      shardLower.localUnit = [&](uint64_t addr) {
++        auto it = std::upper_bound(funcs.begin(), funcs.end(), addr,
++          [](uint64_t v, const Func& f) { return v < f.start; });
++        return it != funcs.begin() && addr < (it - 1)->end &&
++               localFunctions.contains((it - 1) - funcs.begin());
++      };
++      UnitLowerer ul(ctx, *mod, shardLower);
+       Sink sink(ul, st);
+       auto t = clk::now();
+       bool aborted = false;
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -167,7 +167,7 @@
+   void prologue();
+   void flagsInit();
+   void spill(bool flags);                 // store the dirty registers (and the flags when asked)
+-  void fill();
++  void fill(bool registerResult = false);
+   Value* loadRegValue(unsigned cls, unsigned reg);
+ 
+   // ---- control flow
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -558,9 +558,9 @@
+ }
+ 
+ // Registers reloaded after a call (the callee may have changed any of them).
+-void Lower::fill() {
++void Lower::fill(bool registerResult) {
+   for (unsigned i = 0; i < NumStaticGPR; ++i) {
+-    if (!gprUsed[i]) continue;
++    if (!gprUsed[i] || (registerResult && (i == 0 || i == 4))) continue;
+     // rbx 3, rbp 5, r12-r15: callee-saved, still what the spill stored
+     if (m.O.calleeSaved && !reloadAll && (i == 3 || i == 5 || (i >= 12 && i <= 15))) continue;
+     if (i >= 16 && !m.O.storeFlagsAtCalls) continue; // PF/AF are dead after a call
+@@ -568,7 +568,7 @@
+     else B.CreateStore(B.CreateZExt(B.CreateAlignedLoad(I32, gep(i == 16 ? offsetof(Core::CPUState, pf_raw) : offsetof(Core::CPUState, af_raw)), Align(4)), I64), gpr[i]);
+   }
+   for (unsigned i = 0; i < NumStaticFPR; ++i)
+-    if (xmmUsed[i]) B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
++    if (xmmUsed[i] && !(registerResult && i == 0)) B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
+ }
+ 
+ // Every used register from the context (after a hook callback, which may have changed any of them, callee-saved ones included).
+@@ -785,7 +785,7 @@
+         B.SetInsertPoint(other);
+         unwound();
+         B.SetInsertPoint(ok);
+-        fill();
++        fill(r != nullptr);
+         if (r) { // the same values the state holds, through registers
+           if (gpr[0]) B.CreateStore(B.CreateExtractValue(r, {0}), gpr[0]);
+           if (xmm[0]) B.CreateStore(B.CreateExtractValue(r, {2}), xmm[0]);
+@@ -796,7 +796,7 @@
+         unwound();
+       }
+     };
+-    if (!direct || !m.O.callerDirtyCheck || !m.O.dirtyCheck || !m.O.unitIndex || m.O.unitIndex(vaddr) < 0) {
++    if (!direct || (m.O.localUnit && !m.O.localUnit(vaddr)) || !m.O.callerDirtyCheck || !m.O.dirtyCheck || !m.O.unitIndex || m.O.unitIndex(vaddr) < 0) {
+       afterCall(result);
+       fd = FlagDesc{};
+       return;
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -29,6 +29,7 @@
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
+   bool vectorTso = false;
++  std::function<bool(uint64_t)> localUnit; // target is compiled in this module
+   bool callerDirtyCheck = true; // Uncharted: direct calls test the callee's dirty byte too (emitExit)
+   bool tsoLse2 = false;          // Uncharted: scalar TSO with FEAT_LSE2 (no alignment check; inline split fallback); --host oryon
+   // Uncharted: image vaddr ranges of code that does not keep the SysV callee-saved registers (the port's patch caves and
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "3-uncharted-dispatch-cache"
++#define BBR_COMPILER_VERSION "4-uncharted-cross-shard-calls"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

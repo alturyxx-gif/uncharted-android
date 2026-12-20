@@ -86,4 +86,36 @@ aot_read_tls:
     ret
 .cfi_endproc
 .size aot_read_tls, .-aot_read_tls
+
+.p2align 4
+.globl aot_host_repeat
+.type aot_host_repeat,@function
+aot_host_repeat:
+.cfi_startproc
+    push %rbx
+    .cfi_adjust_cfa_offset 8
+    push %r12
+    .cfi_adjust_cfa_offset 8
+    push %r13
+    .cfi_adjust_cfa_offset 8
+    mov %rdi,%rbx
+    mov %rsi,%r12
+    xor %r13d,%r13d
+    test %r12,%r12
+    jz 2f
+1:  mov %rbx,%rdi
+    call aot_host_sysv
+    add %rax,%r13
+    dec %r12
+    jnz 1b
+2:  mov %r13,%rax
+    pop %r13
+    .cfi_adjust_cfa_offset -8
+    pop %r12
+    .cfi_adjust_cfa_offset -8
+    pop %rbx
+    .cfi_adjust_cfa_offset -8
+    ret
+.cfi_endproc
+.size aot_host_repeat, .-aot_host_repeat
 .section .note.GNU-stack,"",@progbits

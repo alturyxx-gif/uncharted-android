@@ -23,6 +23,7 @@ AotHostResult call_host(const void* entry, const uint64_t* gpr, const uint64_t (
 
 extern "C" {
 uint64_t runtime_fiber_stack_top(uint64_t) { return 0; }
+uint64_t runtime_fiber_stack_bounds(uint64_t* bottom) { *bottom=0; return 0; }
 int guest_cpu_init(void) { return 0; }
 int guest_cpu_emulated(void) { return 1; }
 int guest_cpu_signal(int, void*, void*) { return 0; }

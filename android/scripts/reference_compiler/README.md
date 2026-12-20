@@ -40,6 +40,10 @@ Apply after 0002 when producing Uncharted phone libraries. The desktop-built com
 
 Apply after 0003. The expanded inline dispatch cache has 16,384 entries, with its size exported as `bbr_dispatch_cache_count`. The updated Uncharted runtime accepts the earlier 4,096-entry libraries as well. Both retain the immutable release/acquire cache-publishing protocol.
 
-For the optimized O3 build, proven low address bits eliminate a split-access guard when the entire access fits inside one 16-byte LSE2 granule. LLVM's loop unswitch pass can move invariant branch conditions out of loops while retaining the slow path. The existing acquire/release operations and split-access fallback remain in use.
+The initial profile-optimized U3 build stopped at valid call-return targets because its emitted function lookup table was unsorted. The current revision restores the previously working split-access lowering and O3 pipeline while retaining the larger dispatch cache. Profile clustering remains optional and should be tested separately from the cache change.
 
 Optional `BBR_HOT_FUNCS=/absolute/path/to/hot-functions.txt` names a text file of hexadecimal guest unit offsets, one per line in descending sample count. The compiler groups hot functions and their direct branch/call targets within the normal shard byte budget, enabling module-local optimization across formerly separate shards. It retains the sorted runtime unit table and includes the chosen shard's function membership in its resume key. The package manifest records the profile file's SHA-256.
+
+## 0005–0007: CPU efficiency and resume-table correctness
+
+0005 avoids duplicating the dirty-check and call/reload paths across LLVM shards, where the callee cannot inline, and avoids reloading RAX, RSP and XMM0 when the register-call result already supplies them. 0006 adds an opt-in `BBR_TSO_LOOP_CHECKS=1` ScalarEvolution pass and includes the toggle in resume keys. It can move a split-access guard outside an affine loop, keeping the conservative path for unaligned strides. The default O3 pipeline remains the previously tested pipeline. 0007 sorts the function table independently of compile scheduling, including granular flags in the resulting order. The launcher runtime and offline verifier validate this ordering and each function's unit range.

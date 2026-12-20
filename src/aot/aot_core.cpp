@@ -33,7 +33,7 @@
 #include <immintrin.h>
 #endif
 
-extern "C" uint64_t runtime_fiber_stack_top(uint64_t rsp);
+extern "C" uint64_t runtime_fiber_stack_bounds(uint64_t* bottom);
 
 #define BBR_EXPORT extern "C" __attribute__((visibility("default"), used))
 
@@ -51,6 +51,9 @@ struct Thread {
     GuestState s;
     unsigned depth = 0;          // nested aot_call
     uint64_t stack_top = 0;      // guest_set_stack
+    // Emulated fiber switches replace the guest context, invalidating these bounds.
+    uint64_t fiber_bottom = 0, fiber_top = 0;
+    bool fiber_bounds_valid = false;
     void* own_stack = nullptr;   // a default stack this thread got
     // the host call in progress (guest_context_get/set): the state as it resumes, and whether it was replaced
     int in_host = 0;
@@ -170,6 +173,25 @@ const GranRec* FuncAt(uint64_t offset) {
     return offset < f->end ? f : nullptr;
 }
 
+bool CheckFunctionTable() {
+    if (!E.funcs || !E.nfuncs || E.nfuncs > E.count) return false;
+    for (uint64_t i = 1; i < E.count; ++i)
+        if (E.units[i - 1].vaddr >= E.units[i].vaddr) return false;
+    const UnitEntry* end = E.units + E.count;
+    for (uint64_t i = 0; i < E.nfuncs; ++i) {
+        const GranRec& f = E.funcs[i];
+        if (f.start >= f.end || (i && E.funcs[i - 1].start >= f.start)) return false;
+        auto lower = [&](uint64_t addr) {
+            return std::lower_bound(E.units, end, addr,
+                [](const UnitEntry& unit, uint64_t v) { return unit.vaddr < v; });
+        };
+        if (uint64_t(lower(f.start) - E.units) != f.first ||
+            uint64_t(lower(f.end) - E.units) != uint64_t(f.first) + f.count)
+            return false;
+    }
+    return true;
+}
+
 // An address inside a function (a call's return address after a stack switch, an instruction boundary of a granular
 // function): each unit of the function is entered with the resume flag; the one whose switch has the address runs.
 bool EnterInside(GuestState* s, uint64_t target, Thread* t) {
@@ -237,18 +259,31 @@ void HostCall(GuestState* s, uint64_t target, Thread* t, const void* host) {
     t->in_host = 1; t->replaced = 0;
     ++t->host_calls;
     const uint64_t rsp = s->gregs[RSP];
-    uint64_t stack[16] = {};
-    const unsigned stack_words = host && E.hooks.stack_words ? E.hooks.stack_words(host) : 16;
+    uint64_t stack[16];
+    static constexpr uint64_t empty_stack[16] = {};
+    const uint64_t* arguments = empty_stack;
+    const unsigned stack_words = std::min(16u, host && E.hooks.stack_words ? E.hooks.stack_words(host) : 16u);
     if (stack_words) {
         // A fiber has its own guest stack, which can be above or below the thread's stack.
         // Bound the argument reads by the active stack rather than the suspended thread's stack.
         const uint64_t from = rsp + 8;
-        const uint64_t fiber_top = runtime_fiber_stack_top(rsp);
+        if (!t->fiber_bounds_valid) {
+            t->fiber_top = runtime_fiber_stack_bounds(&t->fiber_bottom);
+            t->fiber_bounds_valid = true;
+        }
+        const uint64_t fiber_top = rsp >= t->fiber_bottom && rsp < t->fiber_top ? t->fiber_top : 0;
         const uint64_t top = fiber_top ? fiber_top : t->stack_top;
         uint64_t n = std::min<unsigned>(stack_words, 16);
         if (top && from < top) n = std::min<uint64_t>(n, (top - from) / 8);
         else if (top) n = 0;
-        std::memcpy(stack, reinterpret_cast<const void*>(from), n * 8);
+        // Resolved bridges consume only stack_words and load them before invoking the host.
+        if (host && E.hooks.stack_words && top && n == stack_words && !(from & 7)) {
+            arguments = reinterpret_cast<const uint64_t*>(from);
+        } else {
+            std::memcpy(stack, reinterpret_cast<const void*>(from), n * 8);
+            std::memset(stack + n, 0, (16 - n) * 8);
+            arguments = stack;
+        }
         static const char* stack_trace = std::getenv("BB_AOT_STACK_TRACE");
         static thread_local unsigned traced = 0;
         if (stack_trace && traced < 8 && E.hooks.host_name) {
@@ -257,7 +292,9 @@ void HostCall(GuestState* s, uint64_t target, Thread* t, const void* host) {
                 ++traced;
                 std::fprintf(stderr, "AOT stack: %s rsp=%#" PRIx64 " thread_top=%#" PRIx64
                              " fiber_top=%#" PRIx64 " words=%" PRIu64 " args=%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 ",%#" PRIx64 "\n",
-                             name, rsp, t->stack_top, fiber_top, n, stack[0], stack[1], stack[2], stack[3]);
+                             name, rsp, t->stack_top, fiber_top, n,
+                             n > 0 ? arguments[0] : 0, n > 1 ? arguments[1] : 0,
+                             n > 2 ? arguments[2] : 0, n > 3 ? arguments[3] : 0);
             }
         }
     }
@@ -271,8 +308,8 @@ void HostCall(GuestState* s, uint64_t target, Thread* t, const void* host) {
         for (int i = 0; i < 6; ++i) rec->a[i] = s->gregs[regs[i]];
         rec->result = ~0ull;
     }
-    const AotHostResult r = host ? E.hooks.call_resolved(host, s->gregs, s->xmm.sse.data, stack)
-                                 : E.hooks.call_host(target, s->gregs, s->xmm.sse.data, stack);
+    const AotHostResult r = host ? E.hooks.call_resolved(host, s->gregs, s->xmm.sse.data, arguments)
+                                 : E.hooks.call_host(target, s->gregs, s->xmm.sse.data, arguments);
     if (rec) rec->result = r.rax;
     if (!t->replaced) {
         s->gregs[RAX] = r.rax;
@@ -445,6 +482,10 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
     const auto* nf = Sym<const uint64_t*>("bbr_func_count");
     E.nfuncs = nf ? *nf : 0;
     if (*flags & 16) E.granular = Sym<const uint8_t*>("bbr_func_granular");
+    if ((E.resume_entries || (*flags & 16)) && !CheckFunctionTable()) {
+        std::fprintf(stderr, "AOT: %s: invalid function lookup table\n", path);
+        return -1;
+    }
     if (((*flags & 64) && !E.bodies) || ((*flags & 32) && !E.cache)) { std::fprintf(stderr, "AOT: %s: declared tables missing\n", path); return -1; }
     E.base = image_base;
     // the library's code can reach past the image: the port's thunks next to it are compiled in (make_aot_boot.py)
@@ -545,6 +586,7 @@ extern "C" int aot_context_get(GuestContext* out) {
 extern "C" int aot_context_set(const GuestContext* in) {
     Thread* t = t_self;
     if (!t || !t->in_host) return 0;
+    t->fiber_bounds_valid = false;
     std::memcpy(t->s.gregs, in->gpr, sizeof(in->gpr));
     t->s.mxcsr = in->mxcsr;
     t->s.FCW = in->fcw;

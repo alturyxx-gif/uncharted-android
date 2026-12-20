@@ -1,0 +1,20 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -1106,6 +1106,8 @@
+     std::vector<Func> compiled;
+     compiled.reserve(todo.size());
+     for (size_t i : todo) compiled.push_back(funcs[i]);
++    // Shard scheduling can reorder todo; the runtime binary-searches this table.
++    std::sort(compiled.begin(), compiled.end(), [](const Func& a, const Func& b) { return a.start < b.start; });
+     std::vector<uint64_t> nexts(pre.size());
+     for (size_t i = 0; i < pre.size(); ++i) nexts[i] = i + 1 < pre.size() ? pre[i + 1].entry : textEnd;
+     std::vector<uint8_t> dirtyInit(units.size(), 0);
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "5-uncharted-loop-experiment"
++#define BBR_COMPILER_VERSION "6-uncharted-sorted-resume-table"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)
