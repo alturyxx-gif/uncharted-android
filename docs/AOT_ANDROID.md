@@ -121,7 +121,17 @@ The compiler now avoids duplicate caller dirty checks for direct calls across LL
 
 The opt-in TSO loop pass versioned the aligned path of `bbrc_e8f130`: the baseline search loop has `and`, `cmp`, `b.hi` before `ldapr` every iteration; an aligned fast loop now uses `ldapr` directly after a one-time `tst` before entering. The unaligned loop retains the original check and barrier fallback. In an affine eight-byte-stride synthetic kernel with initialized memory, median time was 0.504 → 0.323 ns at offset 0, 0.505 → 0.374 ns at offset 8, 0.812 → 0.832 ns at offset 1, and 0.823 → 0.830 ns at offset 12. All 136 native output records matched Android FEX and both AOT variants, including aligned and unaligned inputs. Ordered-memory litmus passed one million publications and two million atomic increments at offsets 0, 4 and 12. Both compiler instruction-suite modes reported 1,754 passes, 6 existing failures, 192 unsupported and 53 skipped (plus separate x87 80-bit results).
 
-Raw data: `out/aot-cpu-efficiency/`. The tests cover synthetic kernels and representative game disassembly. The changes have not yet established a full-game speedup.
+Full U3 static comparison (48 profiled units):
+
+| Library | ARM64 instructions | Host stack load/store instructions | Calls | Load/store instructions | Library MiB |
+|---|---:|---:|---:|---:|---:|
+| Cache-only | 91660 | 14713 | 688 | 34760 | 169.99 |
+| Cross-shard/register-result changes | 90740 | 14694 | 661 | 34557 | 165.39 |
+| Combined, with clustering and loop versioning | 92460 | 14707 | 688 | 34819 | 166.37 |
+
+The combined variant trades static code duplication for a shorter aligned hot path. Stack accesses include ABI saves/restores and cannot all be attributed to spills. The table fix was verified against the failed U3 output (38 ordering errors), a clustered synthetic library, and a deliberately unsorted synthetic library rejected by the Android runtime. The combined U3 library built in 618.2 seconds at 9.18 GB peak RSS. All 57,505 units, function ranges, live byte hashes, and runtime symbols passed verification. Package SHA-256 of the library: `944e56968c814e11ce7a41c6c3fec3c3fb915d61fdd173d3aa08355109e45831`.
+
+Raw data: `out/aot-cpu-efficiency/`. The tests cover synthetic kernels and representative game disassembly. The changes have not yet established a full-game speedup. The combined library is locally generated, transferred to the development phone, and awaits a gameplay/profile run.
 
 ## Further AOT hotspots in the indexed museum profile
 
