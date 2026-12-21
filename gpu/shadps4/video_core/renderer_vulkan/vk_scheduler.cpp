@@ -628,15 +628,23 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             if (const char* env = std::getenv("BB_RECORDER_SPIN_US")) {
                 return static_cast<u64>(std::max(0, std::atoi(env)));
             }
+#ifdef __ANDROID__
+            return u64{0};
+#else
             return u64{BbThreads::Available() >= 12 || bb_wfe_enabled() ? 200u : 20u};
+#endif
         }();
-        const BbSpinDeadline spin_until{spin_us};
-        for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
-            bb_wait_word(&queued_chunks, size_t{0});
-            // Without wfe the clock is read every 256 pauses, not per iteration.
-            if ((bb_wfe_enabled() || !(spins & 255)) &&
-                (stoken.stop_requested() || spin_until.Passed())) {
-                break;
+        // A zero budget parks in the condition variable immediately. WFE can wait
+        // past a spin deadline and keeps this thread scheduled on Android.
+        if (spin_us != 0) {
+            const BbSpinDeadline spin_until{spin_us};
+            for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
+                bb_wait_word(&queued_chunks, size_t{0});
+                // Without wfe the clock is read every 256 pauses, not per iteration.
+                if ((bb_wfe_enabled() || !(spins & 255)) &&
+                    (stoken.stop_requested() || spin_until.Passed())) {
+                    break;
+                }
             }
         }
         std::unique_ptr<RecordChunk> chunk;

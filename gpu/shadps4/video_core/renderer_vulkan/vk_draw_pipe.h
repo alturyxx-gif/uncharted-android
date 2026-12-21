@@ -68,7 +68,7 @@ public:
             reinterpret_cast<Header*>(ring.get() + offset)->size = 0;
             at += Capacity - offset;
             head = at;
-            published.store(at, std::memory_order_release);
+            Publish(at);
         }
         WaitForSpace(at, size);
         pending_size = size;
@@ -81,12 +81,8 @@ public:
     void Commit(u32 payload_size) {
         reinterpret_cast<Header*>(ring.get() + head % Capacity)->payload = payload_size;
         head += pending_size;
-        published.store(head, std::memory_order_seq_cst);
+        Publish(head);
         ++packets;
-        if (sleeping.load(std::memory_order_seq_cst)) {
-            wake.fetch_add(1, std::memory_order_seq_cst);
-            wake.notify_one();
-        }
     }
 
     /// Why stage A drained (statistics): a PM4 opcode, or one of these.
@@ -199,6 +195,14 @@ public:
 
 
 private:
+    void Publish(u64 position) {
+        published.store(position, std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_seq_cst)) {
+            wake.fetch_add(1, std::memory_order_seq_cst);
+            wake.notify_one();
+        }
+    }
+
     struct Header {
         u32 size;    ///< bytes to the next packet (0: wrap to the ring start)
         u32 payload; ///< bytes written by the producer
@@ -232,7 +236,11 @@ private:
                     if (const char* env = std::getenv("BB_PIPE_SPIN_US")) {
                         return static_cast<u64>(std::max(0, std::atoi(env)));
                     }
+#ifdef __ANDROID__
+                    return u64{0};
+#else
                     return u64{BbThreads::Available() >= 12 ? 200u : 50u};
+#endif
                 }();
                 // g2-arm64: the counter, not a steady_clock call each time the pipe runs dry;
                 // with wfe (bb_wait_word) the core idles until stage A writes the line
@@ -247,8 +255,11 @@ private:
                         drain_requested.load(std::memory_order_acquire)) {
                         idle_handler(context);
                     }
-                    bb_wait_word(&published, at);
-                    if ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed()) {
+                    if (spin_us != 0) {
+                        bb_wait_word(&published, at);
+                    }
+                    if (spin_us == 0 ||
+                        ((bb_wfe_enabled() || !(spins & 255)) && spin_until.Passed())) {
                         if (held_work.load(std::memory_order_relaxed)) {
                             idle_handler(context); // not across a sleep
                         }

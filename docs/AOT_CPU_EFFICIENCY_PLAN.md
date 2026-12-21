@@ -130,3 +130,30 @@ Five isolated real U3 units were also lowered with the vector-lane option off/on
 ### Diagnostic U3 build ready for the next gameplay capture
 
 The full U3 540p library with XMM8, the previously validated TSO loop pass and hot-root clustering, and sampled edge recording has completed. It passed verification for all 57,505 units, sorted function table/ranges, live and compiler-input hashes, and runtime symbols. Its SHA-256 is `ffb21876fc397270a76848de3b6666c7d87386677eefabe6f11458b0cdd930fc`. The signed development APK (`b4476e7d`) is installed on the S25. The diagnostic ZIP `u3-540p-aot-edge-profile.zip` is in `Download/Uncharted-AOT-Dev/`. Import it, load the museum and collect a representative 60-second edge interval. The log is `aot-edges-u3.log` in the development app's external files directory; use byte offsets around the interval to exclude menus and loading. This build has instrumentation enabled; final CPU efficiency comparisons will use a separately generated library with recording disabled, with the measured weighted direct and indirect profiles.
+
+### Measured U3 museum call-edge profile
+
+The diagnostic library ran for 59.9886 seconds in the museum with the correct library hash and strict AOT. No CPU samples were lost and the game log held 30 FPS. The byte-bounded edge reduction recorded 285,846 direct and 84,182 indirect call samples, representing 4,748 distinct direct caller/site/target triples and 1,379 indirect sites. The 165 dominant-target candidates account for 70,935 predicted hits, or 84.26% of all sampled indirect calls. The ten most frequently hit candidates account for 45.52%. Two call-return sites (0xd9ec17 and 0xd9eac7) exclusively targeted 0x12e8a20, with 9,949 and 7,382 samples respectively. The weighted grouping selected 1,016 functions in four compilation shards and colocated 256,600 of 285,387 sampled cross-function direct edges (89.91%). Source profiles are in `out/aot-phone-profile/u3-museum-aot-edge/analysis/`, with the exact sample interval in `edges-museum.log`.
+
+The uninstrumented candidate uses these direct and indirect profiles, eight vector arguments, the previous TSO loop pass and bounded hot direct inlining. Argument and reload pruning and the vector-lane experiment remain disabled based on the isolated benchmarks. Its eventual GPU/CPU/energy comparison must use the same 540p30 checkpoint and detailed profiling conditions as the previous combined build.
+
+The weighted production candidate completed compilation and passed every offline verification check, including all 57,505 unit hashes, ordered function records and runtime symbols. Its library SHA-256 is `06d1117ab75bb51474d53742a7cddc663a24e265f47faaeffbb47c26684dc4bc`. The package `u3-540p-aot-weighted-profile.zip` was transferred to `Download/Uncharted-AOT-Dev/`. Gameplay validation and a controlled CPU efficiency run are pending. The instrumented diagnostic profile is retained separately and is excluded from performance comparisons.
+
+### Weighted production museum benchmark
+
+The actual weighted library `06d1117a…dc4bc` ran for 60 seconds in strict AOT mode at 540p30 with the same detailed profiler. All CPU sampling records were retained; zero dirty units and zero fallbacks were reported.
+
+| Metric | Previous combined AOT | Weighted AOT | Warm FEX mean (two runs) |
+|---|---:|---:|---:|
+| Sampled CPU seconds | 113.202 | 113.860 | 120.256 |
+| Process CPU utilization | 218.0% | 220.3% | 225.8% |
+| FPS | 30.035 | 30.036 | 30.037 |
+| P99 frame interval (ms) | 35.377 | 35.182 | 34.763 |
+| GPU busy (ms/frame) | 21.763 | 21.862 | 21.804 |
+| Peak sampled PSS (MiB) | 3899 | 3600 | 4333 |
+| Mean battery discharge (W) | 4.982 | 4.640 | 4.835 |
+| CPU hottest sensor start/end C | 62.5/64.1 | 60.6/62.1 | varies |
+| GPU hottest sensor start/end C | 51.7/54.0 | 50.5/52.1 | varies |
+| Battery start/end C | 30.9/31.8 | 29.9/31.0 | varies |
+
+Both AOT runs used the same median CPU policy clocks (2745.6 and 1017.6 MHz) and GPU clock (342 MHz). Weighted AOT showed no additional CPU efficiency gain within this single-run variance, but sampled CPU time remained 5.3% below the warm FEX mean. Peak sampled PSS was 299 MiB lower than combined AOT. Power was lower in the cooler run and is not a controlled energy result. The weighted library's `bbr_lookup_c` including linker thunks changed 120 → 98 samples, `bbrc_12e8a20` 614 → 576, and job/fiber unit `bbrc_da62f0` 321 → 428. Total guest-library samples increased from 17,014 to 17,260 and renderer samples were nearly unchanged (24,663 → 24,712). Raw profiles and symbol report: `out/aot-phone-profile/u3-museum-aot-weighted-full/`. Further work should isolate weighted clustering, guarded indirect specialization and the eight-XMM convention individually against the same game scene before selecting a final configuration.
