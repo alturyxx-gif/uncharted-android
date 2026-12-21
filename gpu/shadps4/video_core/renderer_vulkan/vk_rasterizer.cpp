@@ -41,6 +41,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/renderer_vulkan/vk_stream_dedupe.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -905,26 +906,27 @@ struct StageACopies {
     u64 packets, regs, user_data, ring_flat, ring_stream, reused, reused_bytes;
 } g_stage_a_copies{};
 
-// g2-arm64: BB_STREAM_DEDUPE=1 — a stream-path buffer whose bytes (hashed) match a copy made
-// in the ring's current epoch binds that copy instead of copying again: U1 copies ~10 MB per
-// frame this way, ~97% of it the same bytes as the address's previous copy (stage A only).
-struct StreamDedupe {
-    struct Entry {
-        VAddr address;
-        u64 hash;
-        u64 position; ///< ring position of the copy
-        u64 offset;   ///< ring offset of the copy
-        u64 size;
-    };
-    std::array<Entry, 8192> table{};
-    bool epochs = false; ///< the ring keeps epochs
-
-    Entry& Slot(VAddr address, u64 size) {
-        const u64 key = (address ^ (size << 40)) * 0x9E3779B97F4A7C15ull;
-        return table[key >> (64 - 13)];
-    }
-};
+// g2-arm64: BB_STREAM_DEDUPE=1 — a stream-path buffer whose bytes match a copy made in the
+// ring's current epoch binds that copy instead of copying again: U1 copies ~10 MB per frame this
+// way, ~97% of it the same bytes as the address's previous copy (stage A only). The table and
+// the check: vk_stream_dedupe.h.
 StreamDedupe g_stream_dedupe;
+
+// BB_STREAM_DEDUPE_COMPARE=1 (experiment): the dedupe compares each source with the bytes its
+// slot keeps of the same address's copy (at most 64 MiB in all) instead of hashing every source
+// (XXH3, ~18% of the command thread in U3's museum on the PC). See vk_stream_dedupe.h.
+StreamDedupe::Mode StreamDedupeMode() {
+    static const StreamDedupe::Mode mode = [] {
+        const char* env = std::getenv("BB_STREAM_DEDUPE_COMPARE");
+        if (env && env[0] == '1') {
+            std::printf("Stream dedupe: byte compare against the slot's copy "
+                        "(BB_STREAM_DEDUPE_COMPARE=1)\n");
+            return StreamDedupe::Mode::Compare;
+        }
+        return StreamDedupe::Mode::Hash;
+    }();
+    return mode;
+}
 
 // g2-arm64: on by default (BB_STREAM_DEDUPE=0 turns it off). U2's palace copied 1.37 GB/s of
 // streamed buffers into the ring, 80% of them bytes already in it: with the dedupe 0.27 GB/s
@@ -939,7 +941,7 @@ bool StreamDedupeEnabled() {
     return enabled;
 }
 
-// g2-arm64: BB_STREAM_DEDUPE_MAX=<bytes>: copies above it are neither hashed nor deduplicated.
+// g2-arm64: BB_STREAM_DEDUPE_MAX=<bytes>: copies above it are neither checked nor deduplicated.
 // The hash of every source cost the command processor's thread 16% of its time in U3's
 // museum (simpleperf, 2026-10-31), where the frame is that thread's latency: the dedupe off
 // ran at 34.5 FPS against 32.4-33.7. The small copies (constants) keep the dedupe, which
@@ -1094,36 +1096,43 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     const float dof_scale = DofBlurScale(stage);
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size,
                           bool dedupe = true) {
-        StreamDedupe::Entry* entry = nullptr;
-        u64 hash = 0;
+        std::optional<StreamDedupe::Lookup> lookup;
         if (!source && dedupe && StreamDedupeEnabled() &&
             (StreamDedupeMax() == 0 || size <= StreamDedupeMax()) &&
             memory->IsHostMapped(address, size)) {
-            hash = XXH3_64bits(reinterpret_cast<const void*>(address), size);
-            entry = &g_stream_dedupe.Slot(address, size);
-            const bool reuse = entry->address == address && entry->size == size &&
-                               entry->hash == hash && entry->position >= constant_ring->EpochStart();
+            lookup = g_stream_dedupe.Find(address, reinterpret_cast<const u8*>(address), size,
+                                          constant_ring->EpochStart());
+            const bool reuse = lookup->reuse;
+            const StreamDedupe::Entry* entry = lookup->entry;
             // bbport diagnosis: BB_DEDUPE_STATS=1: per size class (powers of two) the copies
-            // hashed, the bytes hashed and the copies the hash spared; every 10 s.
+            // looked up, the source bytes read by the check (hashed or compared) and the copies
+            // the check spared; every 10 s.
             static const bool dedupe_stats = std::getenv("BB_DEDUPE_STATS") != nullptr;
             if (dedupe_stats) {
                 static std::array<std::array<u64, 3>, 32> buckets{};
                 static auto window = std::chrono::steady_clock::now();
                 auto& b = buckets[std::min<u32>(31, std::bit_width(size))];
                 ++b[0];
-                b[1] += size;
+                b[1] += lookup->examined;
                 b[2] += reuse;
                 const auto now = std::chrono::steady_clock::now();
                 if (now - window >= std::chrono::seconds(10)) {
                     const double secs = std::chrono::duration<double>(now - window).count();
-                    std::printf("Dedupe stats over %.1f s (size up to, hashed/s, MB hashed/s, "
-                                "spared %%):\n", secs);
+                    std::printf("Dedupe stats over %.1f s, %s (size up to, looked up/s, MB "
+                                "checked/s, spared %%):\n", secs,
+                                g_stream_dedupe.GetMode() == StreamDedupe::Mode::Hash
+                                    ? "hash" : "compare");
                     for (u32 i = 0; i < 32; ++i) {
                         if (buckets[i][0]) {
                             std::printf("  <=%llu B: %.0f/s, %.2f MB/s, %.0f%% spared\n",
                                         1ull << i, buckets[i][0] / secs, buckets[i][1] / secs / 1e6,
                                         100.0 * buckets[i][2] / buckets[i][0]);
                         }
+                    }
+                    if (g_stream_dedupe.GetMode() == StreamDedupe::Mode::Compare) {
+                        std::printf("  slots keep %.2f MB, %llu copies over the budget\n",
+                                    g_stream_dedupe.KeptTotal() / 1e6,
+                                    static_cast<unsigned long long>(g_stream_dedupe.OverBudget()));
                     }
                     buckets = {};
                     window = now;
@@ -1165,9 +1174,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             std::memcpy(dst, source, size);
             g_stage_a_copies.ring_flat += size;
         } else {
-            if (entry) {
-                std::memcpy(dst, reinterpret_cast<const void*>(address), size); // mapped
-                *entry = {address, hash, constant_ring->LastAllocation(), *offset, size};
+            if (lookup) {
+                g_stream_dedupe.Store(*lookup, address, reinterpret_cast<const u8*>(address), size,
+                                      dst, constant_ring->LastAllocation(), *offset); // mapped
             } else {
                 memory->CopySparseMemory(address, dst, size);
             }
@@ -1272,6 +1281,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
     if (constant_ring && StreamDedupeEnabled()) {
         if (!g_stream_dedupe.epochs) {
+            g_stream_dedupe.Init(StreamDedupeMode(), 64ull << 20);
             constant_ring->EnableEpochs();
             g_stream_dedupe.epochs = true;
         }
