@@ -146,3 +146,49 @@ On the phone (when AL says it is ready): same APK, `env-u3.txt` with
 separate diagnostic run for the spared share and MB checked per size class (it now also prints
 the slot bytes kept). Compare GpuComm samples in `XXH3_hashLong_64b_default` plus `memcmp` and
 `__memmove_aarch64*` together, not one symbol alone.
+
+## 3.3 Graphics register packets (2026-12-21, cloud session, x86-64 VM)
+
+`ApplyGraphicsRegisterPacket` (liverpool.cpp) runs once per type-3 packet on GpuComm (stage A)
+and again in the draw-preparation scanner and workers (vk_draw_prep.cpp 406, 536). Its register
+copy is a runtime-sized `memcpy` plus `RegDirty::Mark`; then every register-writing or draw
+packet is folded into the running checksum, one 32-bit word per round of
+`(c ^ w) * K; c ^= c >> 29`. That is a serial chain (on AArch64 `ldr w`, `eor`, `mul`,
+`eor ..., lsr 29` per word; multiply latency bound). `tests/bench_reg_checksum.cpp`, synthetic
+SetContextReg packets, best of 9, two runs:
+
+| packet words (registers) | copy + mark | checksum alone | both (current) | both, two words a round |
+|---:|---:|---:|---:|---:|
+| 3 (1) | 2.9-3.7 ns | 4.4-5.4 | 4.4-5.5 | 3.7-4.7 |
+| 4 (2) | 3.0-3.6 | 5.8-7.1 | 5.8-7.2 | 4.0-5.0 |
+| 6 (4) | 3.3-4.1 | 8.7-10.8 | 8.7-11.1 | 4.9-6.1 |
+| 10 (8) | 5.2 | 17.7-18.6 | 17.8-18.6 | 9.1-9.5 |
+| 18 (16) | 6.1-6.4 | 31.6-32.7 | 32.3-33.0 | 16.0-17.4 |
+
+The checksum sets the packet's time; the copy and marks run under it. A fixed-count copy for
+small packets would not show (it is hidden by the chain), so it was not made.
+
+Change (`amdgpu/reg_checksum.h`, its own commit): two words a round (`ldr x`, same three-op
+chain), a lone last word a round of its own. The checksum's values change, so every thread must
+use the same form: it is one inline function behind `Liverpool::HashRegisterPacket`, chosen once
+from `BB_REG_CHECKSUM_WORDS` before any packet (`=1`: one word a round, the previous values bit
+for bit). The checksum is compared only between stage A and the preparation workers at run time
+(vk_draw_prep.cpp, vk_pipeline_cache.cpp 672, vk_rasterizer.cpp 1835), never stored. Each round
+stays a bijection of the state for a given input and an injection of the input for a given
+state, so two streams differing in one round still never collide; collisions need several
+differences that cancel, as before. `tests/test_reg_checksum.cpp` checks the one-word form
+against the old function bit for bit, and that one changed word anywhere in 20,000 random packets
+of 1-40 words changes the two-word result (also after more packets); passes on x86 and AArch64
+(qemu), with and without `BB_REG_CHECKSUM_WORDS=1`. liverpool.cpp and vk_draw_prep.cpp pass
+`clang++ -fsyntax-only` for x86-64 and AArch64.
+
+Expected size on the phone: `ApplyGraphicsRegisterPacket` was 770 samples (1.54 s, ~1.4%) in the
+pre-wait weighted capture, summed over the threads that run it. Halving the chain would save on
+the order of a third to a half of that: well under 1% of sampled CPU, mostly on GpuComm. Small;
+worth keeping only if a phone A/B shows no `prep_checksum` mismatch increase
+(`BBP` counter, vk_pipeline_cache.cpp 674) and the draw-preparation hit rate is unchanged.
+
+```bash
+<desktop-build>/reg-checksum-test && BB_REG_CHECKSUM_WORDS=1 <desktop-build>/reg-checksum-test
+<desktop-build>/reg-checksum-bench
+```

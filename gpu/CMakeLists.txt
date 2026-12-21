@@ -422,6 +422,13 @@ add_executable(stream-dedupe-bench EXCLUDE_FROM_ALL ../tests/bench_stream_dedupe
 target_compile_options(stream-dedupe-bench PRIVATE -O3)
 target_include_directories(stream-dedupe-bench PRIVATE shadps4)
 target_link_libraries(stream-dedupe-bench PRIVATE PkgConfig::XXHASH)
+# The graphics-register checksum (amdgpu/reg_checksum.h) and its microbenchmark.
+add_executable(reg-checksum-test EXCLUDE_FROM_ALL ../tests/test_reg_checksum.cpp)
+target_compile_options(reg-checksum-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(reg-checksum-test PRIVATE shadps4)
+add_executable(reg-checksum-bench EXCLUDE_FROM_ALL ../tests/bench_reg_checksum.cpp)
+target_compile_options(reg-checksum-bench PRIVATE -O3)
+target_include_directories(reg-checksum-bench PRIVATE shadps4)
 add_executable(ui-composition-test EXCLUDE_FROM_ALL ../tests/test_ui_composition.cpp)
 target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(ui-composition-test PRIVATE ..)
