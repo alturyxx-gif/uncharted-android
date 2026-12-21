@@ -68,6 +68,7 @@ struct Thread {
     HostRec ring[512] {};
     unsigned ring_n = 0;
     uint64_t host_calls = 0, dispatches = 0, resumes = 0;
+    uint32_t edge_rng = 0;
 };
 // Every compiled unit receives the state embedded in its owning Thread.
 // Recover it directly on runtime helper calls to avoid Android dynamic TLS.
@@ -106,6 +107,8 @@ struct Engine {
     AotHooks hooks {};
     std::mutex misses_lock;
     FILE* misses = nullptr;
+    std::mutex edge_lock;
+    FILE* edges = nullptr;
     std::atomic<uint64_t> dirty_units {0}, fallbacks {0}, unwound_runs {0};
 } E;
 
@@ -493,6 +496,15 @@ extern "C" int aot_load(const char* path, uintptr_t image_base, uint64_t image_s
     *base = image_base;
     E.hooks = *hooks;
     if (!CheckImage()) return -1;
+    if (const auto* enabled = Sym<const uint64_t*>("bbr_edge_profile_enabled"); enabled && *enabled) {
+        if (const char* path = std::getenv("BB_AOT_EDGE_PROFILE")) {
+            E.edges = std::fopen(path, "a");
+            if (E.edges) {
+                std::fprintf(E.edges, "# run %s sample=1/1024\n", path);
+                std::fflush(E.edges);
+            }
+        }
+    }
     BuildLookup();
     E.host_units.reserve(E.count * (E.bodies ? 2 : 1));
     for (uint64_t i = 0; i < E.count; ++i) {
@@ -665,6 +677,23 @@ BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
     Run(s, target, true, ThreadFromState(s));
 }
 BBR_EXPORT void bbr_dispatch_tail(GuestState* s) { Run(s, s->rip, false, ThreadFromState(s)); }
+
+// Only instrumented compilation emits these calls. Randomized sampling avoids
+// aliasing a fixed sampling interval with alternating indirect targets.
+BBR_EXPORT void bbr_record_edge(GuestState* s, uint64_t caller, uint64_t return_address,
+                                uint64_t target, uint64_t indirect) {
+    if (!E.edges || target - E.base >= E.size || return_address - E.base >= E.size) return;
+    Thread* t = ThreadFromState(s);
+    uint32_t x = t->edge_rng;
+    if (!x) x = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(t)) | 1;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    t->edge_rng = x;
+    if (x & 1023) return;
+    std::lock_guard<std::mutex> guard(E.edge_lock);
+    std::fprintf(E.edges, "%c %" PRIx64 " %" PRIx64 " %" PRIx64 "\n",
+                 indirect ? 'I' : 'D', caller, return_address - E.base, target - E.base);
+    std::fflush(E.edges);
+}
 
 // Register calls (--reg-calls): the body of the unit at `target`, or null (host function, inside a function, missing:
 // the caller takes bbr_dispatch). With the dispatch cache the entry is filled, written once (fn, then target).

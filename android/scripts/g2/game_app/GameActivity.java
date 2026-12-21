@@ -205,6 +205,7 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("BB_CPU", "aot", true);
                 Os.setenv("BB_AOT_LIB", library.getAbsolutePath(), true);
                 Os.setenv("BB_AOT_MISS_LOG", d + "/aot-misses-" + game + ".log", true);
+                Os.setenv("BB_AOT_EDGE_PROFILE", d + "/aot-edges-" + game + ".log", true);
             } else if (getSharedPreferences("launcher", MODE_PRIVATE).contains("native_cpu")) {
                 Os.unsetenv("BB_CPU");
                 Os.unsetenv("BB_AOT_LIB");

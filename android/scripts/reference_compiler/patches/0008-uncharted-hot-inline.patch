@@ -1,0 +1,85 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -648,6 +648,8 @@
+     }
+     fclose(f);
+   }
++  const bool hotInline = [] { const char* value = getenv("BBR_HOT_INLINE"); return value && *value == '1'; }();
++  const std::set<size_t> hotRoots(hot.begin(), hot.end());
+   std::map<size_t, std::vector<uint64_t>> hotTargets;
+   for (size_t index : hot) hotTargets.emplace(index, std::vector<uint64_t>{});
+   if (!hot.empty()) liftOpt.collectTargets = true;
+@@ -832,6 +834,8 @@
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
++    h.u64(hotInline);
++    if (hotInline) { h.u64(hotRoots.size()); for (size_t root : hotRoots) h.u64(root); }
+     h.u64(nshards); h.u64(todo.size());
+     h.u64(hookSites.empty() ? 0 : 1); // (with or without any hook site the lowering takes other paths: the catalog having hooks at all is global)
+   }
+@@ -968,6 +972,19 @@
+           [](uint64_t v, const Func& f) { return v < f.start; });
+         return it != funcs.begin() && addr < (it - 1)->end &&
+                localFunctions.contains((it - 1) - funcs.begin());
++      };
++      if (hotInline) shardLower.hotInlineBytes = [&](uint64_t caller, uint64_t callee) -> unsigned {
++        auto find = [&](uint64_t address) {
++          return std::upper_bound(funcs.begin(), funcs.end(), address,
++            [](uint64_t v, const Func& f) { return v < f.start; });
++        };
++        auto from = find(caller), to = find(callee);
++        if (from == funcs.begin() || to == funcs.begin()) return 0;
++        --from; --to;
++        if (from == to || caller >= from->end || callee != to->start ||
++            !hotRoots.contains(from - funcs.begin())) return 0;
++        const auto bytes = to->end - to->start;
++        return bytes <= 96 ? static_cast<unsigned>(bytes) : 0;
+       };
+       UnitLowerer ul(ctx, *mod, shardLower);
+       Sink sink(ul, st);
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -73,6 +73,7 @@
+   const IR::IRListView& IR;
+   LowerResult* res;
+   uint64_t entryVaddr; // image-relative
++  unsigned hotInlineBytes = 0; // limit additional inlining per unit
+   uint64_t entryRip;   // IRHeader::OriginalRIP (lift address)
+   llvm::Type *I1, *I8, *I16, *I32, *I64, *I128, *Ptr, *V128;
+ 
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -732,6 +732,13 @@
+       if (direct) {
+         CallInst* c = m.O.regCalls ? B.CreateCall(m.bodyFn(vaddr), regArgs()) : B.CreateCall(m.unitFn(vaddr), {S});
+         if (slow) c->addFnAttr(Attribute::NoInline);
++        else if (m.O.hotInlineBytes && m.O.localUnit && m.O.localUnit(vaddr)) {
++          const unsigned size = m.O.hotInlineBytes(entryVaddr, vaddr);
++          if (size && size <= 512 - hotInlineBytes) {
++            c->addFnAttr(Attribute::AlwaysInline);
++            hotInlineBytes += size;
++          }
++        }
+         return m.O.regCalls ? c : nullptr;
+       }
+       auto args = regArgs();
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -29,6 +29,7 @@
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
+   bool vectorTso = false;
++  std::function<unsigned(uint64_t, uint64_t)> hotInlineBytes; // bounded opt-in local direct callee size
+   std::function<bool(uint64_t)> localUnit; // target is compiled in this module
+   bool callerDirtyCheck = true; // Uncharted: direct calls test the callee's dirty byte too (emitExit)
+   bool tsoLse2 = false;          // Uncharted: scalar TSO with FEAT_LSE2 (no alignment check; inline split fallback); --host oryon
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "6-uncharted-sorted-resume-table"
++#define BBR_COMPILER_VERSION "7-uncharted-hot-inline"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

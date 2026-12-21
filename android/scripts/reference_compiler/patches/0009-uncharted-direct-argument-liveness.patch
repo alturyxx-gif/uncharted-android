@@ -1,0 +1,146 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -97,12 +97,12 @@
+ };
+ 
+ // What the pre-pass learns about each unit: whether it is a function start, and where its code ends.
+-struct UnitInfo { uint64_t entry; uint64_t end; bool extra; };
++struct UnitInfo { uint64_t entry; uint64_t end; bool extra; uint16_t argMask = 0x7ff; };
+ struct WeakRec { uint64_t func; FuncResult::WeakJump j; };   // an indirect jump whose case set is not known for sure (and the function it is in)
+ struct RecordSink : UnitSink {
+   std::vector<UnitInfo>& out;
+   explicit RecordSink(std::vector<UnitInfo>& o) : out(o) {}
+-  void unit(uint64_t entry, bool extra, const void*, const UnitMeta& meta) override { out.push_back({entry, meta.end, extra}); }
++  void unit(uint64_t entry, bool extra, const void* ir, const UnitMeta& meta) override { out.push_back({entry, meta.end, extra, bbr::unitArgumentMask(ir)}); }
+ };
+ 
+ uint64_t fnv1a(const std::vector<uint8_t>& d) {
+@@ -702,6 +702,9 @@
+     if (bbrStopRequested()) return 128 + g_bbrStopSignal.load();
+     for (auto& p : part) pre.insert(pre.end(), p.begin(), p.end());
+     std::sort(pre.begin(), pre.end(), [](const UnitInfo& a, const UnitInfo& b) { return a.entry < b.entry || (a.entry == b.entry && a.end > b.end); });
++    // Duplicate discoveries may have different IR coverage. Preserve the union.
++    for (size_t i = pre.size(); i > 1; --i)
++      if (pre[i-2].entry == pre[i-1].entry) pre[i-2].argMask |= pre[i-1].argMask;
+     pre.erase(std::unique(pre.begin(), pre.end(), [](const UnitInfo& a, const UnitInfo& b) { return a.entry == b.entry; }), pre.end());
+     if (opt.granular == CompileOptions::Granular::Jumps)
+       for (auto& w : weak) granular.insert(w.begin(), w.end());
+@@ -807,6 +810,13 @@
+   if (!hookSites.empty()) lo.hookSites = &hookSites;
+   lo.stableHookRefs = true; // a unit names a site by its address, not by its place in the catalog (delta rebuild: the table object defines the symbols)
+   lo.unitIndex = [&starts](uint64_t v) -> int64_t { auto it = std::lower_bound(starts.begin(), starts.end(), v); return it != starts.end() && *it == v ? it - starts.begin() : -1; };
++  const bool pruneArgs = [] { const char* value = getenv("BBR_PRUNE_ARGS"); return value && *value == '1'; }();
++  // Variant bodies can have different IR at the same guest address.
++  if (pruneArgs && catalog.groups.empty()) lo.directArgMask = [&pre](uint64_t v) -> uint16_t {
++    auto it = std::lower_bound(pre.begin(), pre.end(), v, [](const UnitInfo& u, uint64_t addr) { return u.entry < addr; });
++    return it != pre.end() && it->entry == v ? it->argMask : 0x7ff;
++  };
++
+ 
+   bbrStage("compile", "Recompiling");
+   std::vector<ShardStats> stats(nshards);
+@@ -834,6 +844,8 @@
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
++    h.u64(pruneArgs);
++    if (pruneArgs) for (const auto& u : pre) h.u64(u.argMask);
+     h.u64(hotInline);
+     if (hotInline) { h.u64(hotRoots.size()); for (size_t root : hotRoots) h.u64(root); }
+     h.u64(nshards); h.u64(todo.size());
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -140,7 +140,7 @@
+   Value* dispatchCacheFn(Value* target, llvm::BasicBlock*& miss); // inline dispatch cache: fn on a hit (insert point there)
+   Value* curGpr(unsigned g);             // the guest register's current value (its alloca, else the context)
+   Value* curXmm(unsigned x);
+-  std::vector<Value*> regArgs();         // S and the argument registers, in BodyTy order
++  std::vector<Value*> regArgs(uint16_t mask = 0x7ff);         // S and the argument registers, in BodyTy order
+   Value* reloc(uint64_t liftAddr);       // image-relative addressing: ImgBase + (addr - liftBase)
+   Value* A(W w);                         // operand value
+   bool K(W w, uint64_t& k);              // operand is an InlineConstant
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -206,10 +206,35 @@
+ // rdi rsi rdx rcx r8 r9, and rsp: a callee reads it at once (its pops); through the context that load raced the caller's store
+ // and the core replayed it on every call (backend stalls 7x FEX's in the indirect-call benchmark)
+ static constexpr unsigned kArgGpr[7] = {7, 6, 2, 1, 8, 9, 4};
+-std::vector<Value*> Lower::regArgs() {
++// A body's prologue references only parameters for registers used by its IR.
++// Preserve every register in GuestState, including the arguments omitted here.
++uint16_t unitArgumentMask(const void* irView) {
++  using namespace IR;
++  const auto& ir = *static_cast<const IRListView*>(irView);
++  uint16_t mask = 0;
++  auto mark = [&](unsigned reg, bool gpr) {
++    if (gpr) {
++      for (unsigned i = 0; i < 7; ++i) if (kArgGpr[i] == reg) mask |= 1u << i;
++    } else if (reg < 4) mask |= 1u << (7 + reg);
++  };
++  for (auto [block, header] : ir.GetBlocks()) {
++    (void)header;
++    for (auto [node, op] : ir.GetCode(block)) {
++      if (op->Op == OP_LOADREGISTER) {
++        auto* load = op->C<IROp_LoadRegister>();
++        mark(load->Reg, load->Class == RegClass::GPR);
++      } else if (op->Op == OP_STOREREGISTER) {
++        PhysicalRegister pr(node);
++        mark(pr.Reg, pr.AsRegClass() == RegClass::GPRFixed);
++      }
++    }
++  }
++  return mask;
++}
++std::vector<Value*> Lower::regArgs(uint16_t mask) {
+   std::vector<Value*> a{S};
+-  for (unsigned g : kArgGpr) a.push_back(curGpr(g));
+-  for (unsigned x = 0; x < 4; ++x) a.push_back(curXmm(x));
++  for (unsigned i = 0; i < 7; ++i) a.push_back(mask & (1u << i) ? curGpr(kArgGpr[i]) : c64(0));
++  for (unsigned x = 0; x < 4; ++x) a.push_back(mask & (1u << (7 + x)) ? curXmm(x) : ConstantAggregateZero::get(V128));
+   return a;
+ }
+ 
+@@ -730,7 +755,7 @@
+     // the callee; with register calls the result {rax, rip, xmm0} (else null: read the state)
+     auto callIt = [&](bool slow) -> Value* {
+       if (direct) {
+-        CallInst* c = m.O.regCalls ? B.CreateCall(m.bodyFn(vaddr), regArgs()) : B.CreateCall(m.unitFn(vaddr), {S});
++        CallInst* c = m.O.regCalls ? B.CreateCall(m.bodyFn(vaddr), regArgs(m.O.directArgMask ? m.O.directArgMask(vaddr) : 0x7ff)) : B.CreateCall(m.unitFn(vaddr), {S});
+         if (slow) c->addFnAttr(Attribute::NoInline);
+         else if (m.O.hotInlineBytes && m.O.localUnit && m.O.localUnit(vaddr)) {
+           const unsigned size = m.O.hotInlineBytes(entryVaddr, vaddr);
+@@ -853,7 +878,7 @@
+     CallInst* c;
+     if (direct) {
+       ++res->directCalls;
+-      c = B.CreateCall(m.bodyFn(vaddr), regArgs());
++      c = B.CreateCall(m.bodyFn(vaddr), regArgs(m.O.directArgMask ? m.O.directArgMask(vaddr) : 0x7ff));
+     } else {
+       ++res->dispatchCalls;
+       B.CreateAlignedStore(target, gep(ripOff), Align(8));
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -29,6 +29,7 @@
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
+   bool vectorTso = false;
++  std::function<uint16_t(uint64_t)> directArgMask; // canonical body arguments actually used by the target
+   std::function<unsigned(uint64_t, uint64_t)> hotInlineBytes; // bounded opt-in local direct callee size
+   std::function<bool(uint64_t)> localUnit; // target is compiled in this module
+   bool callerDirtyCheck = true; // Uncharted: direct calls test the callee's dirty byte too (emitExit)
+@@ -93,5 +94,6 @@
+   std::unique_ptr<Impl> impl_;
+ };
+ 
++namespace bbr { uint16_t unitArgumentMask(const void* irView); }
+ std::string unitName(uint64_t vaddr); // "bbr_<hex>"
+ std::string unitNameWith(const std::string& prefix, uint64_t vaddr); // "<prefix><hex>"
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "7-uncharted-hot-inline"
++#define BBR_COMPILER_VERSION "8-uncharted-direct-arg-liveness"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

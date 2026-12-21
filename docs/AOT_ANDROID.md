@@ -131,7 +131,20 @@ Full U3 static comparison (48 profiled units):
 
 The combined variant trades static code duplication for a shorter aligned hot path. Stack accesses include ABI saves/restores and cannot all be attributed to spills. The table fix was verified against the failed U3 output (38 ordering errors), a clustered synthetic library, and a deliberately unsorted synthetic library rejected by the Android runtime. The combined U3 library built in 618.2 seconds at 9.18 GB peak RSS. All 57,505 units, function ranges, live byte hashes, and runtime symbols passed verification. Package SHA-256 of the library: `944e56968c814e11ce7a41c6c3fec3c3fb915d61fdd173d3aa08355109e45831`.
 
-Raw data: `out/aot-cpu-efficiency/`. The tests cover synthetic kernels and representative game disassembly. The changes have not yet established a full-game speedup. The combined library is locally generated, transferred to the development phone, and awaits a gameplay/profile run.
+Raw data: `out/aot-cpu-efficiency/`. The tests cover synthetic kernels and representative game disassembly. The changes have not yet established a full-game speedup. The combined library subsequently completed a 60-second detailed museum profile on the S25 at 540p30 (zero dirty units, fallbacks, or lost CPU samples). The actual loaded SHA-256 was 944e5696…e45831. The intervening runtime-only capture used the old game library (ec94dc09…d7bef).
+
+| Metric | Previous AOT | New runtime only | Combined AOT | FEX mean (2 runs) |
+|---|---:|---:|---:|---:|
+| Sampled CPU time (s) | 115.818 | 115.188 | 113.202 | 120.256 |
+| Process CPU utilization (%) | 223.6 | 223.3 | 218.0 | 225.8 |
+| FPS | 30.035 | 30.039 | 30.035 | 30.037 |
+| P99 frame interval (ms) | 34.538 | 34.872 | 35.377 | 34.763 |
+| GPU busy (ms/frame) | 21.744 | 21.846 | 21.763 | 21.804 |
+| Peak sampled PSS (MiB) | 4079 | 4170 | 3899 | 4333 |
+| Mean battery discharge (W) | 4.520 | 4.641 | 4.982 | 4.835 |
+| Battery start/end C | 29.3/30.6 | 28.9/30.1 | 30.9/31.8 | varies |
+
+Combined AOT used 2.3% less sampled CPU time than the prior AOT and 5.9% less than the mean FEX captures. `bbr_lookup_c` samples dropped 500 → 114 (77.2%), the search loop `bbrc_e8f130` 612 → 575, and dynamic TLS resolver samples 763 → 661. The combined run started warmer and drew more reported device power; it does not establish an energy efficiency gain. Raw profiles are in `out/aot-phone-profile/u3-museum-aot-{efficiency-full,combined-full}/`.
 
 ## Further AOT hotspots in the indexed museum profile
 

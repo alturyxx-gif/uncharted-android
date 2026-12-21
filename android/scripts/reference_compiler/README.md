@@ -47,3 +47,22 @@ Optional `BBR_HOT_FUNCS=/absolute/path/to/hot-functions.txt` names a text file o
 ## 0005–0007: CPU efficiency and resume-table correctness
 
 0005 avoids duplicating the dirty-check and call/reload paths across LLVM shards, where the callee cannot inline, and avoids reloading RAX, RSP and XMM0 when the register-call result already supplies them. 0006 adds an opt-in `BBR_TSO_LOOP_CHECKS=1` ScalarEvolution pass and includes the toggle in resume keys. It can move a split-access guard outside an affine loop, keeping the conservative path for unaligned strides. The default O3 pipeline remains the previously tested pipeline. 0007 sorts the function table independently of compile scheduling, including granular flags in the resulting order. The launcher runtime and offline verifier validate this ordering and each function's unit range.
+
+## 0008–0013: Further CPU efficiency experiments
+
+These options default to the previous compiler behavior and can be benchmarked separately. The compiler includes the selection in resume keys; the Android package manifest records enabled options and hashes of profile input files.
+
+- `BBR_HOT_INLINE=1` with `BBR_HOT_FUNCS`: requests inlining for small local direct callees of sampled hot roots, bounded to 512 guest bytes per calling unit and 96 per callee. Dirty paths retain their non-inlined call.
+- `BBR_PRUNE_ARGS=1`: derives per-unit register-argument use summaries from the pre-pass FEX IR. Direct calls and jumps supply zero for parameters the exact callee body never reads, with the complete guest state still materialized. Duplicate unit summaries are unioned. Variants retain full arguments.
+- `BBR_VECTOR_LANES=1`: retains vector representation for partial vector moves, lane inserts and duplicates, and narrow ordinary vector loads. TSO lowering is unchanged.
+- `BBR_XMM_ARGS=8`: passes XMM4–7 in the remaining AAPCS64 vector argument registers. The shared library's compiled bodies and indirect dispatch helpers use one consistent signature; the exported state-pointer wrappers and runtime remain unchanged. The argument pruning experiment recognizes all eight XMM arguments.
+- `BBR_INDIRECT_PROFILE=/path/to/edges.txt`: each record is an image-relative hexadecimal return address and predicted target separated by whitespace. Only a compiled, ABI-safe target is eligible. The actual target is compared at runtime; other targets go through the original dispatch path. The experiment applies to indirect calls, and does not specialize tail jumps.
+- `BBR_PRUNE_RELOADS=1`: conservatively skips call-return register reloads proved overwritten before the first read in the return block's prefix. Hooked/granular units retain full reloads.
+
+Select these options independently. Their synthetic correctness and performance results are recorded in `docs/AOT_CPU_EFFICIENCY_PLAN.md`. Actual game profile edges must be collected before enabling indirect specialization for a game library.
+
+## 0014–0015: Sampled call edges and weighted clustering
+
+`BBR_RECORD_EDGES=1` produces a diagnostic library with a sampled call recording helper (one randomly selected sample per 1,024 calls). The development launcher directs records to `aot-edges-<game>.log` in its external files directory. The file has run markers and records of direct (`D`) or indirect (`I`) call, caller unit offset, return address offset and target offset. Do not use this instrumented library for performance comparisons. `android/scripts/aot/analyze_call_edges.py` reduces the log to weighted direct caller/target counts, hot caller roots, a report of all sampled targets, and a conservative monomorphic indirect profile. The default indirect selection requires 32 samples and at least 90% dominance.
+
+`BBR_DIRECT_PROFILE=/path/to/direct-targets.txt` selects profile-weighted grouping of up to four compilation shards. It ranks observed cross-function edges by call counts, groups caller and callee within the normal per-shard byte budget, and then balances the remaining functions. With `BBR_HOT_INLINE=1`, only edges with at least 32 observations qualify for bounded extra inlining. The emitted function table remains sorted independently of compilation order. The package manifest records the profile hash and instrumentation flag. Use the recorded direct and indirect profiles for production experiments with `BBR_RECORD_EDGES` disabled.

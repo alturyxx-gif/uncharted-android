@@ -1,0 +1,118 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -645,6 +645,25 @@
+       const size_t index = (it - 1) - funcs.begin();
+       if (std::binary_search(todo.begin(), todo.end(), index) &&
+           std::find(hot.begin(), hot.end(), index) == hot.end()) hot.push_back(index);
++    }
++    fclose(f);
++  }
++  // Observed indirect call sites are keyed by the image-relative guest return address.
++  std::map<uint64_t, uint64_t> indirectProfile;
++  if (const char* profile = getenv("BBR_INDIRECT_PROFILE"); profile && *profile) {
++    FILE* f = fopen(profile, "r");
++    if (!f) { perror(profile); return 1; }
++    char line[256];
++    while (fgets(line, sizeof line, f)) {
++      uint64_t site, target;
++      char* start = line;
++      while (*start == ' ' || *start == '\t') ++start;
++      if (*start == '#' || *start == '\n' || !*start) continue;
++      if (sscanf(start, "%" SCNx64 " %" SCNx64, &site, &target) != 2 ||
++          (indirectProfile.count(site) && indirectProfile[site] != target)) {
++        fclose(f); fprintf(stderr, "bb-recomp: invalid indirect profile record: %s", line); return 1;
++      }
++      indirectProfile[site] = target;
+     }
+     fclose(f);
+   }
+@@ -812,6 +831,11 @@
+   if (!hookSites.empty()) lo.hookSites = &hookSites;
+   lo.stableHookRefs = true; // a unit names a site by its address, not by its place in the catalog (delta rebuild: the table object defines the symbols)
+   lo.unitIndex = [&starts](uint64_t v) -> int64_t { auto it = std::lower_bound(starts.begin(), starts.end(), v); return it != starts.end() && *it == v ? it - starts.begin() : -1; };
++  if (!indirectProfile.empty() && catalog.groups.empty()) lo.indirectCallTarget = [&indirectProfile, &starts](uint64_t site) -> int64_t {
++    auto it = indirectProfile.find(site);
++    if (it == indirectProfile.end() || !std::binary_search(starts.begin(), starts.end(), it->second)) return -1;
++    return it->second;
++  };
+   const bool pruneArgs = [] { const char* value = getenv("BBR_PRUNE_ARGS"); return value && *value == '1'; }();
+   // Variant bodies can have different IR at the same guest address.
+   if (pruneArgs && catalog.groups.empty()) lo.directArgMask = [&pre](uint64_t v) -> uint16_t {
+@@ -850,6 +874,8 @@
+     h.u64(lo.vectorLanes);
+     h.u64(pruneArgs);
+     if (pruneArgs) for (const auto& u : pre) h.u64(u.argMask);
++    h.u64(indirectProfile.size());
++    for (auto [site, target] : indirectProfile) { h.u64(site); h.u64(target); }
+     h.u64(hotInline);
+     if (hotInline) { h.u64(hotRoots.size()); for (size_t root : hotRoots) h.u64(root); }
+     h.u64(nshards); h.u64(todo.size());
+--- a/src/jit_host.cpp
++++ b/src/jit_host.cpp
+@@ -115,6 +115,8 @@
+       setModuleTarget(*mod, *j.tm);
+       LowerOptions lo;
+       lo.regCalls = getenv("BBR_REG_CALLS") != nullptr; // Uncharted: test the register convention in the in-process JIT
++      if (const char* count = getenv("BBR_XMM_ARGS"); lo.regCalls && count && !strcmp(count, "8")) lo.vectorArgCount = 8;
++      if (const char* lanes = getenv("BBR_VECTOR_LANES")) lo.vectorLanes = *lanes == '1';
+       lo.liftBase = j.liftBase; lo.imageSize = j.imageSize; lo.fixedImageBase = true; lo.imageBase = j.liftBase;
+       lo.aarch64 = false; lo.hiddenUnits = false; lo.calleeSaved = j.calleeSaved; lo.resumeEntries = j.resumeEntries; lo.storeFlagsAtCalls = true;
+       lo.isKnownUnit = [](uint64_t) { return false; };
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -768,9 +768,33 @@
+         }
+         return m.O.regCalls ? c : nullptr;
+       }
+-      auto args = regArgs();
+-      args.insert(args.begin() + 1, target);
+-      return B.CreateCall(m.dispatchHelper(false), args);
++      auto generic = [&]() -> Value* {
++        auto args = regArgs();
++        args.insert(args.begin() + 1, target);
++        return B.CreateCall(m.dispatchHelper(false), args);
++      };
++      uint64_t returnVaddr = 0;
++      int64_t predicted = -1;
++      if (m.O.indirectCallTarget && addrConst(op->CallReturnAddress, returnVaddr) && returnVaddr >= m.O.liftBase)
++        predicted = m.O.indirectCallTarget(returnVaddr - m.O.liftBase);
++      if (predicted < 0 || !m.O.isKnownUnit || !m.O.isKnownUnit(predicted)) return generic();
++      for (auto& range : m.O.abiUnsafe)
++        if (uint64_t(predicted) >= range.first && uint64_t(predicted) < range.second) return generic();
++      auto* specialized = newBB("indirect.predicted");
++      auto* miss = newBB("indirect.other");
++      auto* join = newBB("indirect.join");
++      B.CreateCondBr(B.CreateICmpEQ(target, reloc(m.O.liftBase + predicted)), specialized, miss);
++      B.SetInsertPoint(specialized);
++      Value* directResult = B.CreateCall(m.bodyFn(predicted), regArgs(m.O.directArgMask ? m.O.directArgMask(predicted) : 0x7fff));
++      B.CreateBr(join);
++      B.SetInsertPoint(miss);
++      Value* otherResult = generic();
++      B.CreateBr(join);
++      B.SetInsertPoint(join);
++      auto* result = B.CreatePHI(m.RetTy, 2);
++      result->addIncoming(directResult, specialized);
++      result->addIncoming(otherResult, miss);
++      return result;
+     };
+     Value* result = nullptr;
+     if (direct) {
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -30,6 +30,7 @@
+   uint64_t imageBase = 0;
+   bool vectorLanes = false; // experimental vector-preserving partial moves and lane operations
+   bool vectorTso = false;
++  std::function<int64_t(uint64_t)> indirectCallTarget; // guest return address -> profiled target, or -1
+   std::function<uint16_t(uint64_t)> directArgMask; // canonical body arguments actually used by the target
+   std::function<unsigned(uint64_t, uint64_t)> hotInlineBytes; // bounded opt-in local direct callee size
+   std::function<bool(uint64_t)> localUnit; // target is compiled in this module
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "10-uncharted-vector-register-args"
++#define BBR_COMPILER_VERSION "11-uncharted-indirect-call-profile"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

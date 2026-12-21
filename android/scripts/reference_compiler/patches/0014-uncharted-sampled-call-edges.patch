@@ -1,0 +1,58 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -167,6 +167,8 @@
+     new GlobalVariable(m, cty, true, GlobalValue::ExternalLinkage, ConstantArray::get(cty, cs), "bbr_units_c");
+   }
+   new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, units.size()), "bbr_unit_count");
++  if (const char* edges = getenv("BBR_RECORD_EDGES"); edges && *edges == '1')
++    new GlobalVariable(m, i64, true, GlobalValue::ExternalLinkage, ConstantInt::get(i64, 1), "bbr_edge_profile_enabled");
+   auto arr64 = [&](const std::vector<uint64_t>& v, const char* name) {
+     std::vector<Constant*> xs; xs.reserve(v.size());
+     for (uint64_t h : v) xs.push_back(ConstantInt::get(i64, h));
+@@ -813,6 +815,7 @@
+   lo.imageSize = 0;
+   for (auto& s : img.loads) lo.imageSize = std::max(lo.imageSize, s.vaddr + s.memsz);
+   lo.aarch64 = opt.target.aarch64;
++  lo.recordEdges = [] { const char* value = getenv("BBR_RECORD_EDGES"); return value && *value == '1'; }();
+   lo.pruneReloads = [] { const char* value = getenv("BBR_PRUNE_RELOADS"); return value && *value == '1'; }();
+   lo.vectorLanes = [] { const char* value = getenv("BBR_VECTOR_LANES"); return value && *value == '1'; }();
+   lo.vectorTso = liftOpt.tso && !liftOpt.scalarTsoOnly;
+@@ -871,6 +874,7 @@
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
++    h.u64(lo.recordEdges);
+     h.u64(lo.pruneReloads);
+     h.u64(lo.vectorArgCount);
+     h.u64(lo.vectorLanes);
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -746,6 +746,9 @@
+     Value* retAddr = A(op->CallReturnAddress);
+     ++res->callExits;
+     spill(m.O.storeFlagsAtCalls);
++    if (m.O.recordEdges)
++      B.CreateCall(m.helper("bbr_record_edge", m.Void, {Ptr, I64, I64, I64, I64}),
++                   {S, c64(entryVaddr), retAddr, target, c64(!direct)});
+     callBlock = B.GetInsertBlock();
+     reloadAll = false;
+     if (direct)
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -28,6 +28,7 @@
+   uint64_t imageSize = 0;      // bytes from liftBase that hold the image: a `Constant` inside is a relocatable address
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
++  bool recordEdges = false; // diagnostic-only sampled direct/indirect call edge recording
+   bool pruneReloads = false; // skip provably overwritten call-return register reloads
+   bool vectorLanes = false; // experimental vector-preserving partial moves and lane operations
+   bool vectorTso = false;
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "12-uncharted-call-return-liveness"
++#define BBR_COMPILER_VERSION "13-uncharted-sampled-call-edges"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

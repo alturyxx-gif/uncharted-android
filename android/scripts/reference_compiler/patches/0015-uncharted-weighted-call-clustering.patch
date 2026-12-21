@@ -1,0 +1,145 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -666,6 +666,25 @@
+         fclose(f); fprintf(stderr, "bb-recomp: invalid indirect profile record: %s", line); return 1;
+       }
+       indirectProfile[site] = target;
++    }
++    fclose(f);
++  }
++  // Weighted direct edges from the diagnostic build. The caller is a unit
++  // entry, so map both endpoints to their containing guest functions.
++  std::map<std::pair<uint64_t, uint64_t>, uint64_t> directProfile;
++  if (const char* profile = getenv("BBR_DIRECT_PROFILE"); profile && *profile) {
++    FILE* f = fopen(profile, "r");
++    if (!f) { perror(profile); return 1; }
++    char line[256];
++    while (fgets(line, sizeof line, f)) {
++      uint64_t caller, target, count;
++      char* start = line;
++      while (*start == ' ' || *start == '\t') ++start;
++      if (*start == '#' || *start == '\n' || !*start) continue;
++      if (sscanf(start, "%" SCNx64 " %" SCNx64 " %" SCNu64, &caller, &target, &count) != 3 || !count) {
++        fclose(f); fprintf(stderr, "bb-recomp: invalid direct profile record: %s", line); return 1;
++      }
++      directProfile[{caller, target}] += count;
+     }
+     fclose(f);
+   }
+@@ -753,7 +772,81 @@
+       } else perror(opt.granularList.c_str());
+     }
+   }
+-  if (!hot.empty() && nshards > 1) {
++  if (!directProfile.empty() && nshards > 1) {
++    const uint64_t budget = std::max<uint64_t>(1, totalBytes / nshards);
++    const size_t maxGroups = std::min<unsigned>(4, nshards - 1);
++    auto functionAt = [&](uint64_t address) -> size_t {
++      auto it = std::upper_bound(funcs.begin(), funcs.end(), address,
++        [](uint64_t v, const Func& fn) { return v < fn.start; });
++      if (it == funcs.begin() || address >= (it - 1)->end) return funcs.size();
++      return (it - 1) - funcs.begin();
++    };
++    std::map<std::pair<size_t, size_t>, uint64_t> weights;
++    for (const auto& [edge, count] : directProfile) {
++      size_t caller = functionAt(edge.first), target = functionAt(edge.second);
++      if (caller != target && caller < funcs.size() && target < funcs.size() &&
++          std::binary_search(todo.begin(), todo.end(), caller) && std::binary_search(todo.begin(), todo.end(), target))
++        weights[{std::min(caller, target), std::max(caller, target)}] += count;
++    }
++    std::vector<std::pair<std::pair<size_t, size_t>, uint64_t>> edges(weights.begin(), weights.end());
++    std::sort(edges.begin(), edges.end(), [](const auto& a, const auto& b) {
++      return a.second > b.second || (a.second == b.second && a.first < b.first);
++    });
++    std::vector<std::vector<size_t>> groups;
++    std::vector<uint64_t> sizes;
++    std::map<size_t, size_t> assigned;
++    auto bytesOf = [&](size_t index) { return funcs[index].end - funcs[index].start; };
++    uint64_t totalWeight = 0, localWeight = 0;
++    for (const auto& [edge, count] : edges) {
++      totalWeight += count;
++      auto a = assigned.find(edge.first), b = assigned.find(edge.second);
++      if (a != assigned.end() && b != assigned.end()) {
++        if (a->second == b->second) localWeight += count;
++        continue;
++      }
++      if (a != assigned.end() || b != assigned.end()) {
++        const size_t group = a != assigned.end() ? a->second : b->second;
++        const size_t missing = a != assigned.end() ? edge.second : edge.first;
++        if (bytesOf(missing) > budget - sizes[group]) continue;
++        groups[group].push_back(missing); sizes[group] += bytesOf(missing); assigned[missing] = group;
++        localWeight += count;
++        continue;
++      }
++      const uint64_t bytes = bytesOf(edge.first) + bytesOf(edge.second);
++      if (bytes > budget || assigned.size() + 2 >= todo.size()) continue;
++      size_t group = 0;
++      while (group < groups.size() && bytes > budget - sizes[group]) ++group;
++      if (group == groups.size()) {
++        if (groups.size() == maxGroups) continue;
++        groups.emplace_back(); sizes.push_back(0);
++      }
++      groups[group].push_back(edge.first); groups[group].push_back(edge.second);
++      sizes[group] += bytes; assigned[edge.first] = assigned[edge.second] = group;
++      localWeight += count;
++    }
++    if (!groups.empty()) {
++      std::vector<size_t> ordered;
++      uint64_t bytes = 0;
++      for (size_t k = 0; k < groups.size(); ++k) {
++        ordered.insert(ordered.end(), groups[k].begin(), groups[k].end());
++        bytes += sizes[k]; bound[k+1] = ordered.size();
++      }
++      for (size_t index : todo) if (!assigned.count(index)) ordered.push_back(index);
++      todo.swap(ordered);
++      size_t j = assigned.size(); uint64_t acc = 0;
++      for (size_t k = groups.size() + 1; k < nshards; ++k) {
++        const uint64_t target = (totalBytes - bytes) * (k - groups.size()) / (nshards - groups.size());
++        while (j < todo.size() && acc < target && todo.size() - j > nshards - k) {
++          acc += bytesOf(todo[j]); ++j;
++        }
++        bound[k] = j;
++      }
++      say("weighted direct clustering: %zu functions in %zu shards, %" PRIu64 "/%" PRIu64 " sampled cross-function edges colocated\n",
++          assigned.size(), groups.size(), localWeight, totalWeight);
++    } else {
++      say("weighted direct clustering: no eligible cross-function edges fit the shard budget\n");
++    }
++  } else   if (!hot.empty() && nshards > 1) {
+     const uint64_t budget = std::max<uint64_t>(1, totalBytes / nshards);
+     std::vector<size_t> first;
+     std::set<size_t> moved;
+@@ -880,6 +973,8 @@
+     h.u64(lo.vectorLanes);
+     h.u64(pruneArgs);
+     if (pruneArgs) for (const auto& u : pre) h.u64(u.argMask);
++    h.u64(directProfile.size());
++    for (const auto& [edge, count] : directProfile) { h.u64(edge.first); h.u64(edge.second); h.u64(count); }
+     h.u64(indirectProfile.size());
+     for (auto [site, target] : indirectProfile) { h.u64(site); h.u64(target); }
+     h.u64(hotInline);
+@@ -1029,8 +1124,13 @@
+         auto from = find(caller), to = find(callee);
+         if (from == funcs.begin() || to == funcs.begin()) return 0;
+         --from; --to;
+-        if (from == to || caller >= from->end || callee != to->start ||
+-            !hotRoots.contains(from - funcs.begin())) return 0;
++        if (from == to || caller >= from->end || callee != to->start) return 0;
++        if (directProfile.empty()) {
++          if (!hotRoots.contains(from - funcs.begin())) return 0;
++        } else {
++          auto edge = directProfile.find({caller, callee});
++          if (edge == directProfile.end() || edge->second < 32) return 0;
++        }
+         const auto bytes = to->end - to->start;
+         return bytes <= 96 ? static_cast<unsigned>(bytes) : 0;
+       };
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "13-uncharted-sampled-call-edges"
++#define BBR_COMPILER_VERSION "14-uncharted-weighted-direct-clustering"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

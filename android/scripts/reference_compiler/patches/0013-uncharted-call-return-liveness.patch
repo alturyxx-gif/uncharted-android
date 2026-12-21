@@ -1,0 +1,123 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -813,6 +813,7 @@
+   lo.imageSize = 0;
+   for (auto& s : img.loads) lo.imageSize = std::max(lo.imageSize, s.vaddr + s.memsz);
+   lo.aarch64 = opt.target.aarch64;
++  lo.pruneReloads = [] { const char* value = getenv("BBR_PRUNE_RELOADS"); return value && *value == '1'; }();
+   lo.vectorLanes = [] { const char* value = getenv("BBR_VECTOR_LANES"); return value && *value == '1'; }();
+   lo.vectorTso = liftOpt.tso && !liftOpt.scalarTsoOnly;
+   lo.atomicMemcpySet = lo.vectorTso;
+@@ -870,6 +871,7 @@
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
++    h.u64(lo.pruneReloads);
+     h.u64(lo.vectorArgCount);
+     h.u64(lo.vectorLanes);
+     h.u64(pruneArgs);
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -103,6 +103,7 @@
+   std::set<uint32_t> quietLoop;             // blocks of loops with no guest store, atomic, fence or exit: their guest loads are volatile
+   uint32_t curBlock = ~0u;                  // the IR block being emitted
+   uint64_t dirty = 0;                       // static registers (bit g: GPR g, bit 18+x: XMM x) that differ from the context
++  std::unordered_map<uint32_t, uint64_t> deadAtEntry; // overwritten before use at a call-return block
+   std::unordered_map<uint32_t, uint64_t> dirtyIn; // per block, from the dataflow in run()
+   uint32_t curGuest = 0;       // offset of the current guest instruction from the entry (GuestOpcode)
+   std::set<std::string> unsup; // unsupported op names of this unit
+@@ -168,7 +169,7 @@
+   void prologue();
+   void flagsInit();
+   void spill(bool flags);                 // store the dirty registers (and the flags when asked)
+-  void fill(bool registerResult = false);
++  void fill(bool registerResult = false, uint64_t dead = 0);
+   Value* loadRegValue(unsigned cls, unsigned reg);
+ 
+   // ---- control flow
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -585,9 +585,9 @@
+ }
+ 
+ // Registers reloaded after a call (the callee may have changed any of them).
+-void Lower::fill(bool registerResult) {
++void Lower::fill(bool registerResult, uint64_t dead) {
+   for (unsigned i = 0; i < NumStaticGPR; ++i) {
+-    if (!gprUsed[i] || (registerResult && (i == 0 || i == 4))) continue;
++    if (!gprUsed[i] || (dead & (1ull << i)) || (registerResult && (i == 0 || i == 4))) continue;
+     // rbx 3, rbp 5, r12-r15: callee-saved, still what the spill stored
+     if (m.O.calleeSaved && !reloadAll && (i == 3 || i == 5 || (i >= 12 && i <= 15))) continue;
+     if (i >= 16 && !m.O.storeFlagsAtCalls) continue; // PF/AF are dead after a call
+@@ -595,7 +595,7 @@
+     else B.CreateStore(B.CreateZExt(B.CreateAlignedLoad(I32, gep(i == 16 ? offsetof(Core::CPUState, pf_raw) : offsetof(Core::CPUState, af_raw)), Align(4)), I64), gpr[i]);
+   }
+   for (unsigned i = 0; i < NumStaticFPR; ++i)
+-    if (xmmUsed[i] && !(registerResult && i == 0)) B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
++    if (xmmUsed[i] && !(dead & (1ull << (NumStaticGPR + i))) && !(registerResult && i == 0)) B.CreateStore(B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
+ }
+ 
+ // Every used register from the context (after a hook callback, which may have changed any of them, callee-saved ones included).
+@@ -843,11 +843,12 @@
+         B.SetInsertPoint(other);
+         unwound();
+         B.SetInsertPoint(ok);
+-        fill(r != nullptr);
++        const uint64_t dead = m.O.pruneReloads ? deadAtEntry[op->CallReturnBlock.ID().Value] : 0;
++        fill(r != nullptr, dead);
+         if (r) { // the same values the state holds, through registers
+-          if (gpr[0]) B.CreateStore(B.CreateExtractValue(r, {0}), gpr[0]);
+-          if (xmm[0]) B.CreateStore(B.CreateExtractValue(r, {2}), xmm[0]);
+-          if (gpr[4]) B.CreateStore(B.CreateExtractValue(r, {3}), gpr[4]);
++          if (gpr[0] && !(dead & 1)) B.CreateStore(B.CreateExtractValue(r, {0}), gpr[0]);
++          if (xmm[0] && !(dead & (1ull << NumStaticGPR))) B.CreateStore(B.CreateExtractValue(r, {2}), xmm[0]);
++          if (gpr[4] && !(dead & (1ull << 4))) B.CreateStore(B.CreateExtractValue(r, {3}), gpr[4]);
+         }
+         B.CreateBr(bbOf[op->CallReturnBlock.ID().Value]);
+       } else {
+@@ -1144,6 +1145,26 @@
+   }
+   std::reverse(post.begin(), post.end());
+   hookReachable.insert(post.begin(), post.end());
++
++  // Call return state is complete. A full register write before its first
++  // read can avoid a reload on that particular edge. Stop at operations with
++  // implicit state or control effects; resume/hook splits retain full loads.
++  if (m.O.pruneReloads && !granular && !m.O.hookSites) for (uint32_t id : order) {
++    uint64_t read = 0, dead = 0;
++    for (auto [node, op] : IR.GetCode(blocks[id].node)) {
++      if (op->Op == IR::OP_LOADREGISTER) {
++        auto* o = op->C<IR::IROp_LoadRegister>();
++        read |= 1ull << (o->Class == IR::RegClass::GPR ? o->Reg : NumStaticGPR + o->Reg);
++      } else if (op->Op == IR::OP_STOREREGISTER) {
++        IR::PhysicalRegister pr(node);
++        const uint64_t bit = 1ull << (pr.AsRegClass() == IR::RegClass::GPRFixed ? pr.Reg : NumStaticGPR + pr.Reg);
++        if (!(read & bit)) dead |= bit;
++      } else if (op->Op != IR::OP_CONSTANT && op->Op != IR::OP_ENTRYPOINTOFFSET && op->Op != IR::OP_GUESTOPCODE) {
++        break;
++      }
++    }
++    deadAtEntry[id] = dead;
++  }
+ 
+   // Which static registers may differ from the context at each block start: a register is dirty from its
+   // StoreRegister until the next spill (exit, call, syscall); a call's return block starts clean.
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -28,6 +28,7 @@
+   uint64_t imageSize = 0;      // bytes from liftBase that hold the image: a `Constant` inside is a relocatable address
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
++  bool pruneReloads = false; // skip provably overwritten call-return register reloads
+   bool vectorLanes = false; // experimental vector-preserving partial moves and lane operations
+   bool vectorTso = false;
+   std::function<int64_t(uint64_t)> indirectCallTarget; // guest return address -> profiled target, or -1
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "11-uncharted-indirect-call-profile"
++#define BBR_COMPILER_VERSION "12-uncharted-call-return-liveness"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

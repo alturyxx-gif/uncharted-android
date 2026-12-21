@@ -1,0 +1,89 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -794,6 +794,7 @@
+   lo.imageSize = 0;
+   for (auto& s : img.loads) lo.imageSize = std::max(lo.imageSize, s.vaddr + s.memsz);
+   lo.aarch64 = opt.target.aarch64;
++  lo.vectorLanes = [] { const char* value = getenv("BBR_VECTOR_LANES"); return value && *value == '1'; }();
+   lo.vectorTso = liftOpt.tso && !liftOpt.scalarTsoOnly;
+   lo.atomicMemcpySet = lo.vectorTso;
+   lo.storeFlagsAtCalls = opt.storeFlagsAtCalls;
+@@ -844,6 +845,7 @@
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
++    h.u64(lo.vectorLanes);
+     h.u64(pruneArgs);
+     if (pruneArgs) for (const auto& u : pre) h.u64(u.argMask);
+     h.u64(hotInline);
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -28,6 +28,7 @@
+   uint64_t imageSize = 0;      // bytes from liftBase that hold the image: a `Constant` inside is a relocatable address
+   bool fixedImageBase = false; // true: addresses become constants (imageBase); false: the global bbr_image_base
+   uint64_t imageBase = 0;
++  bool vectorLanes = false; // experimental vector-preserving partial moves and lane operations
+   bool vectorTso = false;
+   std::function<uint16_t(uint64_t)> directArgMask; // canonical body arguments actually used by the target
+   std::function<unsigned(uint64_t, uint64_t)> hotInlineBytes; // bounded opt-in local direct callee size
+--- a/src/lower_ops.cpp
++++ b/src/lower_ops.cpp
+@@ -54,6 +54,12 @@
+   auto ld = [&](Type* t) { auto* l = B.CreateAlignedLoad(t, p, Align(1)); l->setVolatile(vol); return l; };
+   if (!fpr) return zx(ld(iN(bytes * 8)));
+   if (bytes == 16) return ld(V128);
++  if (m.O.vectorLanes && bytes && 16 % bytes == 0) {
++    auto* lane = FixedVectorType::get(iN(bytes * 8), 1);
++    SmallVector<int, 16> mask(16 / bytes, 1);
++    mask[0] = 0;
++    return B.CreateBitCast(B.CreateShuffleVector(ld(lane), ConstantAggregateZero::get(lane), mask), V128);
++  }
+   return zextToV(ld(iN(bytes * 8)));
+ }
+ void Lower::storeVal(Value* addr, Value* v, unsigned bytes, bool fpr) {
+--- a/src/lower_vector.cpp
++++ b/src/lower_vector.cpp
+@@ -196,7 +196,7 @@
+   }
+   case OP_VMOV: {
+     Value* v = A(op->C<IROp_VMov>()->Source);
+-    def(node, size >= 16 ? v : wide(lowInt(v, size * 8)));
++    def(node, size >= 16 ? v : m.O.vectorLanes ? wide(lanesI(v, size, 1)) : wide(lowInt(v, size * 8)));
+     return true;
+   }
+   case OP_VCASTFROMGPR: {
+@@ -222,12 +222,23 @@
+   }
+   case OP_VINSELEMENT: {
+     auto* o = op->C<IROp_VInsElement>();
+-    Value* x = B.CreateExtractElement(lanesI(A(o->SrcVector), 16, e), (uint64_t)o->SrcIdx);
+-    def(node, B.CreateBitCast(B.CreateInsertElement(lanesI(A(o->DestVector), 16, e), x, (uint64_t)o->DestIdx), V128));
++    if (m.O.vectorLanes) {
++      SmallVector<int, 16> mask;
++      const unsigned lanes = 16 / e;
++      for (unsigned i = 0; i < lanes; ++i) mask.push_back(i == o->DestIdx ? lanes + o->SrcIdx : i);
++      def(node, B.CreateBitCast(B.CreateShuffleVector(lanesI(A(o->DestVector), 16, e), lanesI(A(o->SrcVector), 16, e), mask), V128));
++    } else {
++      Value* x = B.CreateExtractElement(lanesI(A(o->SrcVector), 16, e), (uint64_t)o->SrcIdx);
++      def(node, B.CreateBitCast(B.CreateInsertElement(lanesI(A(o->DestVector), 16, e), x, (uint64_t)o->DestIdx), V128));
++    }
+     return true;
+   }
+   case OP_VDUPELEMENT: {
+     auto* o = op->C<IROp_VDupElement>();
++    if (m.O.vectorLanes) {
++      SmallVector<int, 16> mask(n, o->Index);
++      return ret(B.CreateShuffleVector(lanesI(A(o->Vector), 16, e), mask));
++    }
+     Value* x = B.CreateExtractElement(lanesI(A(o->Vector), 16, e), (uint64_t)o->Index);
+     return ret(B.CreateVectorSplat(n, x));
+   }
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "8-uncharted-direct-arg-liveness"
++#define BBR_COMPILER_VERSION "9-uncharted-vector-lanes"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

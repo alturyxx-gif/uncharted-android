@@ -1,0 +1,133 @@
+--- a/src/compile.cpp
++++ b/src/compile.cpp
+@@ -97,7 +97,7 @@
+ };
+ 
+ // What the pre-pass learns about each unit: whether it is a function start, and where its code ends.
+-struct UnitInfo { uint64_t entry; uint64_t end; bool extra; uint16_t argMask = 0x7ff; };
++struct UnitInfo { uint64_t entry; uint64_t end; bool extra; uint16_t argMask = 0x7fff; };
+ struct WeakRec { uint64_t func; FuncResult::WeakJump j; };   // an indirect jump whose case set is not known for sure (and the function it is in)
+ struct RecordSink : UnitSink {
+   std::vector<UnitInfo>& out;
+@@ -804,6 +804,7 @@
+   lo.dirtyCheck = opt.dirtyCheck;
+   lo.dispatchCache = opt.dispatchCache;
+   lo.regCalls = opt.regCalls;
++  if (const char* count = getenv("BBR_XMM_ARGS"); opt.regCalls && count && !strcmp(count, "8")) lo.vectorArgCount = 8;
+   lo.abiUnsafe = opt.abiUnsafe;
+   // Uncharted: LSE2 makes unaligned LDAPR/STLR atomic within 16 bytes; x86-64 hosts (the PC test target) need no alignment check
+   // either (their loads and stores are TSO; the atomics only keep LLVM from reordering them)
+@@ -815,7 +816,7 @@
+   // Variant bodies can have different IR at the same guest address.
+   if (pruneArgs && catalog.groups.empty()) lo.directArgMask = [&pre](uint64_t v) -> uint16_t {
+     auto it = std::lower_bound(pre.begin(), pre.end(), v, [](const UnitInfo& u, uint64_t addr) { return u.entry < addr; });
+-    return it != pre.end() && it->entry == v ? it->argMask : 0x7ff;
++    return it != pre.end() && it->entry == v ? it->argMask : 0x7fff;
+   };
+ 
+ 
+@@ -845,6 +846,7 @@
+     h.u64(starts.size()); for (uint64_t v : starts) h.u64(v);
+     h.u64(granular.size()); for (uint64_t v : granular) h.u64(v);
+     h.u64(funcs.size()); for (const Func& f : funcs) { h.u64(f.start); h.u64(f.end); h.u64(f.kind); }
++    h.u64(lo.vectorArgCount);
+     h.u64(lo.vectorLanes);
+     h.u64(pruneArgs);
+     if (pruneArgs) for (const auto& u : pre) h.u64(u.argMask);
+--- a/src/lower_impl.h
++++ b/src/lower_impl.h
+@@ -140,7 +140,7 @@
+   Value* dispatchCacheFn(Value* target, llvm::BasicBlock*& miss); // inline dispatch cache: fn on a hit (insert point there)
+   Value* curGpr(unsigned g);             // the guest register's current value (its alloca, else the context)
+   Value* curXmm(unsigned x);
+-  std::vector<Value*> regArgs(uint16_t mask = 0x7ff);         // S and the argument registers, in BodyTy order
++  std::vector<Value*> regArgs(uint16_t mask = 0x7fff);         // S and the argument registers, in BodyTy order
+   Value* reloc(uint64_t liftAddr);       // image-relative addressing: ImgBase + (addr - liftBase)
+   Value* A(W w);                         // operand value
+   bool K(W w, uint64_t& k);              // operand is an InlineConstant
+--- a/src/lower_llvm.cpp
++++ b/src/lower_llvm.cpp
+@@ -32,7 +32,9 @@
+   I64 = Type::getInt64Ty(C); I128 = Type::getInt128Ty(C); Ptr = PointerType::getUnqual(C);
+   V128 = FixedVectorType::get(I64, 2); Void = Type::getVoidTy(C);
+   RetTy = StructType::get(C, {I64, I64, V128, I64}); // rax, rip, xmm0, rsp
+-  BodyTy = FunctionType::get(RetTy, {Ptr, I64, I64, I64, I64, I64, I64, I64, V128, V128, V128, V128}, false); // s, rdi rsi rdx rcx r8 r9 rsp, xmm0-3
++  std::vector<Type*> params = {Ptr, I64, I64, I64, I64, I64, I64, I64};
++  params.insert(params.end(), O.vectorArgCount, V128);
++  BodyTy = FunctionType::get(RetTy, params, false); // s, rdi rsi rdx rcx r8 r9 rsp, xmm arguments
+ }
+ 
+ FunctionCallee ModuleCtx::helper(const char* name, Type* ret, ArrayRef<Type*> args) {
+@@ -215,7 +217,7 @@
+   auto mark = [&](unsigned reg, bool gpr) {
+     if (gpr) {
+       for (unsigned i = 0; i < 7; ++i) if (kArgGpr[i] == reg) mask |= 1u << i;
+-    } else if (reg < 4) mask |= 1u << (7 + reg);
++    } else if (reg < 8) mask |= 1u << (7 + reg);
+   };
+   for (auto [block, header] : ir.GetBlocks()) {
+     (void)header;
+@@ -234,7 +236,7 @@
+ std::vector<Value*> Lower::regArgs(uint16_t mask) {
+   std::vector<Value*> a{S};
+   for (unsigned i = 0; i < 7; ++i) a.push_back(mask & (1u << i) ? curGpr(kArgGpr[i]) : c64(0));
+-  for (unsigned x = 0; x < 4; ++x) a.push_back(mask & (1u << (7 + x)) ? curXmm(x) : ConstantAggregateZero::get(V128));
++  for (unsigned x = 0; x < m.O.vectorArgCount; ++x) a.push_back(mask & (1u << (7 + x)) ? curXmm(x) : ConstantAggregateZero::get(V128));
+   return a;
+ }
+ 
+@@ -547,7 +549,7 @@
+   for (unsigned i = 0; i < NumStaticFPR; ++i) {
+     if (!xmmUsed[i]) continue;
+     xmm[i] = newAlloca(V128, "x");
+-    B.CreateStore(m.O.regCalls && i < 4 ? (Value*)F->getArg(8 + i)
++    B.CreateStore(m.O.regCalls && i < m.O.vectorArgCount ? (Value*)F->getArg(8 + i)
+                                          : B.CreateAlignedLoad(V128, gep(offsetof(Core::CPUState, xmm.sse.data) + 16 * i), Align(16)), xmm[i]);
+   }
+   fN = newAlloca(I1, "N"); fZ = newAlloca(I1, "Z"); fC = newAlloca(I1, "C"); fV = newAlloca(I1, "V");
+@@ -755,7 +757,7 @@
+     // the callee; with register calls the result {rax, rip, xmm0} (else null: read the state)
+     auto callIt = [&](bool slow) -> Value* {
+       if (direct) {
+-        CallInst* c = m.O.regCalls ? B.CreateCall(m.bodyFn(vaddr), regArgs(m.O.directArgMask ? m.O.directArgMask(vaddr) : 0x7ff)) : B.CreateCall(m.unitFn(vaddr), {S});
++        CallInst* c = m.O.regCalls ? B.CreateCall(m.bodyFn(vaddr), regArgs(m.O.directArgMask ? m.O.directArgMask(vaddr) : 0x7fff)) : B.CreateCall(m.unitFn(vaddr), {S});
+         if (slow) c->addFnAttr(Attribute::NoInline);
+         else if (m.O.hotInlineBytes && m.O.localUnit && m.O.localUnit(vaddr)) {
+           const unsigned size = m.O.hotInlineBytes(entryVaddr, vaddr);
+@@ -878,7 +880,7 @@
+     CallInst* c;
+     if (direct) {
+       ++res->directCalls;
+-      c = B.CreateCall(m.bodyFn(vaddr), regArgs(m.O.directArgMask ? m.O.directArgMask(vaddr) : 0x7ff));
++      c = B.CreateCall(m.bodyFn(vaddr), regArgs(m.O.directArgMask ? m.O.directArgMask(vaddr) : 0x7fff));
+     } else {
+       ++res->dispatchCalls;
+       B.CreateAlignedStore(target, gep(ripOff), Align(8));
+@@ -1345,7 +1347,7 @@
+   auto at = [&](uint64_t off) { return b.CreateGEP(m.I8, s, {ConstantInt::get(m.I64, off)}); };
+   std::vector<Value*> args{s};
+   for (unsigned g : kArgGpr) args.push_back(b.CreateAlignedLoad(m.I64, at(offsetof(Core::CPUState, gregs) + 8 * g), Align(8)));
+-  for (unsigned x = 0; x < 4; ++x) args.push_back(b.CreateAlignedLoad(m.V128, at(offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16)));
++  for (unsigned x = 0; x < m.O.vectorArgCount; ++x) args.push_back(b.CreateAlignedLoad(m.V128, at(offsetof(Core::CPUState, xmm.sse.data) + 16 * x), Align(16)));
+   auto* c = b.CreateCall(&f, args);
+   c->addFnAttr(Attribute::NoInline); // one copy of the body: callers inline the body, not the wrapper
+   b.CreateRetVoid();
+--- a/src/lower_llvm.h
++++ b/src/lower_llvm.h
+@@ -40,6 +40,7 @@
+   // call into one every register is reloaded (--abi-unsafe)
+   std::vector<std::pair<uint64_t, uint64_t>> abiUnsafe;
+   bool frameCheckRsp = true;     // Uncharted: a call returns to its frame only with rip and rsp as expected (fibers share code)
++  unsigned vectorArgCount = 4; // local register-call ABI vector arguments
+   bool regCalls = false;         // Uncharted: register calling convention between units (docs: AOT_DESIGN.md, "Register calls"); abi flag 64
+   bool dispatchCache = false;    // Uncharted: indirect calls/jumps look up bbr_dispatch_cache inline first (dispatchCacheFn)
+   bool aliasTags = true;         // Uncharted: TBAA tags separate GuestState accesses from guest memory (tagAliasClasses)
+--- a/src/version.h
++++ b/src/version.h
+@@ -9,5 +9,5 @@
+ #endif
+ // Bumped by hand whenever the code the tool generates for a given input changes: the lifter (FEX), the lowering, the optimiser/codegen settings, the LLVM
+ // version, the naming of symbols. It is what --resume keys and the build manifest are tied to (docs/COMPILER.md, "Compiler version"); the tool version is not.
+-#define BBR_COMPILER_VERSION "9-uncharted-vector-lanes"
++#define BBR_COMPILER_VERSION "10-uncharted-vector-register-args"
+ constexpr unsigned kBbrAbiVersion = 2; // bbr_abi_version in the table object (compile.cpp), abi_version of libbbaot.json, and what the runtime (libbbcpu) must accept (== 2). 2: the layout of 1; bumped in tool 1.2.0 to force a rebuild with the fixes (docs/RECOMP_ABI.md)

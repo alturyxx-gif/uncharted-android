@@ -29,6 +29,14 @@ verify_args=()
 package_args=()
 if [[ -n ${BBR_HOT_FUNCS:-} ]]; then package_args+=(--hot-functions "$BBR_HOT_FUNCS"); fi
 if [[ ${BBR_TSO_LOOP_CHECKS:-0} == 1 ]]; then package_args+=(--tso-loop-checks); fi
+if [[ ${BBR_HOT_INLINE:-0} == 1 ]]; then package_args+=(--hot-inline); fi
+if [[ ${BBR_PRUNE_ARGS:-0} == 1 ]]; then package_args+=(--prune-args); fi
+if [[ ${BBR_PRUNE_RELOADS:-0} == 1 ]]; then package_args+=(--prune-reloads); fi
+if [[ ${BBR_VECTOR_LANES:-0} == 1 ]]; then package_args+=(--vector-lanes); fi
+if [[ ${BBR_XMM_ARGS:-4} == 8 ]]; then package_args+=(--xmm-args 8); fi
+if [[ -n ${BBR_INDIRECT_PROFILE:-} ]]; then package_args+=(--indirect-profile "$BBR_INDIRECT_PROFILE"); fi
+if [[ -n ${BBR_DIRECT_PROFILE:-} ]]; then package_args+=(--direct-profile "$BBR_DIRECT_PROFILE"); fi
+if [[ ${BBR_RECORD_EDGES:-0} == 1 ]]; then package_args+=(--record-edges); fi
 if [[ -n ${BB_ANDROID_LOADER:-} ]]; then verify_args+=(--loader "$BB_ANDROID_LOADER"); fi
 python3 "$here/verify_android_aot.py" --library "$lib" --compiler-input "$input" --dump "$output/dump" \
     --report "$output/work/verification.json" "${verify_args[@]}"

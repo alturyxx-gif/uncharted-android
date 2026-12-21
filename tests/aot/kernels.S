@@ -143,6 +143,34 @@ function aot_loop_stride
 2:  ret
 end aot_loop_stride
 
+// A guest-only vector calling convention exercises XMM4..7 across a call.
+function aot_vector_leaf
+    paddq %xmm5,%xmm4
+    pxor %xmm6,%xmm4
+    paddq %xmm7,%xmm4
+    movq %xmm4,%rax
+    ret
+end aot_vector_leaf
+
+function aot_loop_vectorcall
+    push %rbx
+    .cfi_adjust_cfa_offset 8
+    mov %rdi,%rbx
+    movdqu (%rsi),%xmm4
+    movdqu (%rdx),%xmm5
+    pshufd $0x4e,%xmm4,%xmm6
+    pshufd $0xb1,%xmm5,%xmm7
+    xor %eax,%eax
+    test %rbx,%rbx
+    jz 2f
+1:  call aot_vector_leaf
+    dec %rbx
+    jnz 1b
+2:  pop %rbx
+    .cfi_adjust_cfa_offset -8
+    ret
+end aot_loop_vectorcall
+
 function aot_loop_atomic
     xor %eax,%eax
 1:  mov %rdx,%rcx

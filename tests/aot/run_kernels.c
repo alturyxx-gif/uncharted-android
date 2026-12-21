@@ -40,6 +40,7 @@ DECLARE(loop_flags);
 DECLARE(loop_simd);
 DECLARE(loop_memory);
 DECLARE(loop_stride);
+DECLARE(loop_vectorcall);
 DECLARE(loop_atomic);
 DECLARE(loop_direct);
 DECLARE(loop_indirect);
@@ -98,6 +99,7 @@ static int bench(void)
     LOOP(simd, (uintptr_t)lanes, (uintptr_t)addend);
     LOOP(memory, (uintptr_t)buffer, 5);
     LOOP(stride, (uintptr_t)(stride_buffer + stride_offset), 0);
+    LOOP(vectorcall, (uintptr_t)lanes, (uintptr_t)addend);
     LOOP(atomic, (uintptr_t)&atomic_word, 3);
     LOOP(direct, 12345, 0);
     LOOP(indirect, 12345, 0);
@@ -180,15 +182,16 @@ int main(int argc, char **argv)
         _Alignas(16) uint8_t stride_bytes[96];
         for (unsigned j = 0; j < sizeof(stride_bytes); ++j) stride_bytes[j] = (uint8_t)(a >> (j % 8 * 8)) ^ (uint8_t)j;
         const uint64_t l_stride = CALL(loop_stride, n, (uintptr_t)(stride_bytes + i % 16), 0);
+        const uint64_t l_vectorcall = CALL(loop_vectorcall, n, (uintptr_t)lv, (uintptr_t)rv);
         const uint64_t l_atomic = CALL(loop_atomic, n, (uintptr_t)&aw, b);
         const uint64_t l_direct = CALL(loop_direct, n, a, 0);
         const uint64_t l_indirect = CALL(loop_indirect, n, a, 0);
         uint64_t digest = 0;
         for (unsigned j = 0; j < sizeof(buf64); ++j) digest = digest * 131 + buf64[j];
         printf("loop %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64
-               " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
+               " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 "\n",
                l_integer, l_flags, l_simd, lv[0], lv[1], l_memory, digest, l_atomic, aw,
-               l_direct, l_indirect, l_stride);
+               l_direct, l_indirect, l_stride, l_vectorcall);
     }
 #ifdef AOT_REFERENCE
     if (getenv("AOT_DIRTY_UNIT")) fprintf(stderr, "dirty entries: %" PRIu64 "\n", dirty_entries);
