@@ -48,3 +48,4 @@ CUSA*/
 
 # The G2 over Wi-Fi: its address is personal (read by android/scripts/g2/runs/g2.sh)
 android/scripts/g2/device.txt
+.claude.local.md
