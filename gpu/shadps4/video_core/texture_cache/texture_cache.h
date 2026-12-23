@@ -436,6 +436,18 @@ private:
     Common::SlotVector<Image> slot_images;
     Common::SlotVector<ImageView> slot_image_views;
     tsl::robin_map<u64, Sampler> samplers;
+    struct SamplerMemoEntry {
+        AmdGpu::Sampler sampler;
+        Sampler::Border border;
+        u32 bias_bits;
+        bool is_depth;
+        const TextureCache* owner;
+        u64 tick;
+        vk::Sampler handle;
+    };
+#ifdef __ANDROID__
+    std::array<SamplerMemoEntry, 256> draw_sampler_memo{};
+#endif
     std::unordered_set<ImageId> download_images;
     u64 total_used_memory = 0;
     u64 registered_image_bytes = 0; ///< bbport: guest bytes of registered images (diagnostics)

@@ -42,6 +42,13 @@ if [ "$PUBLIC" = 1 ]; then
 fi
 cp -r "$HERE/../recipes" "$W/assets/"
 if [ -n "$ASSETS_DIR" ]; then cp -r "$ASSETS_DIR"/. "$W/assets/"; fi
+# Optional Bloodframe engine and its notices. Lossless.dll is imported by the user.
+if [ -n "${LSFG_ENGINE_DIR:-}" ]; then
+    LSFG_ENGINE_DIR=$(realpath "$LSFG_ENGINE_DIR")
+    mkdir -p "$W/assets/licenses/bloodframe"
+    cp "$LSFG_ENGINE_DIR"/licenses/* "$W/assets/licenses/bloodframe/"
+    EXTRA_LIBS="${EXTRA_LIBS:-} $LSFG_ENGINE_DIR/lib/libbloodframe.so"
+fi
 LINK_EXTRA+=(-A "$W/assets")
 cd "$W"
 # A javac error fails the build (`| grep ... || true` hid it until 2026-10-30: the APK then shipped

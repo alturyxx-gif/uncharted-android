@@ -1,0 +1,217 @@
+diff --git a/android/bb_lsfg.cpp b/android/bb_lsfg.cpp
+index 3dcbf75..6d85701 100644
+--- a/android/bb_lsfg.cpp
++++ b/android/bb_lsfg.cpp
+@@ -22,6 +22,9 @@
+ #include <vector>
+ 
+ #include "bb_spirv.hpp"
++#include <fstream>
++#include <cstdlib>
++#include <iterator>
+ #include "extract/extract.hpp"
+ #include "extract/trans.hpp"
+ #include "lsfg_3_1.hpp"
+@@ -120,9 +123,21 @@ void initialize_runtime() {
+             return BbSpirv::Get(BbSpirv::Set::Half, name);
+         case SetFp32Spirv:
+             return BbSpirv::Get(BbSpirv::Set::Full, name);
+-        default:
++        default: {
++            const char* options=std::getenv("BB_LSFG_DXBC_OPTIONS");
++            if (options && (std::strtoul(options,nullptr,10)&32)) {
++                const char* directory=std::getenv("BB_LSFG_DXBC_OPT_DIR");
++                if (!directory || !*directory) throw std::runtime_error("DXBC diagnostic cache path missing");
++                std::ifstream input(std::string(directory)+"/"+name+".spv",std::ios::binary);
++                std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),{});
++                if(bytes.size()<20 || bytes.size()%4 || bytes[0]!=3 || bytes[1]!=2 ||
++                   bytes[2]!=35 || bytes[3]!=7)
++                    throw std::runtime_error("DXBC diagnostic cache is missing or invalid for "+name);
++                return bytes;
++            }
+             return Extract::translateShader(Extract::getShader(name));
+         }
++        }
+     };
+     const auto identity = identity_of(g_config);
+     const auto format = static_cast<VkFormat>(g_config.shared_format);
+diff --git a/src/extract/trans.cpp b/src/extract/trans.cpp
+index 1e513c5..db285eb 100644
+--- a/src/extract/trans.cpp
++++ b/src/extract/trans.cpp
+@@ -8,8 +8,10 @@
+ 
+ #include <cstdint>
+ #include <cstddef>
++#include <cstdlib>
+ #include <algorithm>
+ #include <vector>
++#include <unordered_set>
+ 
+ using namespace Extract;
+ 
+@@ -24,7 +26,18 @@ std::vector<uint8_t> Extract::translateShader(std::vector<uint8_t> bytecode) {
+     // compile the shader
+     dxvk::DxbcReader reader(reinterpret_cast<const char*>(bytecode.data()), bytecode.size());
+     dxvk::DxbcModule module(reader);
+-    const dxvk::DxbcModuleInfo info{};
++    dxvk::DxbcModuleInfo info{};
++    unsigned options=0;
++    // Diagnostic switches for comparing DXBC behavior on mobile Vulkan implementations.
++    // Keep the baseline unchanged unless explicitly requested.
++    if (const char* value = std::getenv("BB_LSFG_DXBC_OPTIONS")) {
++        options = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
++        info.options.zeroInitWorkgroupMemory = (options & 1) != 0;
++        info.options.forceVolatileTgsmAccess = (options & 2) != 0;
++        info.options.forceComputeUavBarriers = (options & 4) != 0;
++        if (options & 8)
++            info.options.floatControl.set(dxvk::DxbcFloatControlFlag::PreserveNan32);
++    }
+     auto code = module.compile(info, "CS");
+ 
+     // find all bindings
+@@ -68,6 +81,144 @@ std::vector<uint8_t> Extract::translateShader(std::vector<uint8_t> bytecode) {
+                 = static_cast<uint8_t>(i);
+     #pragma clang diagnostic pop
+ 
++    // Diagnose a possible floating point contraction / backend arithmetic issue.
++    // The flag is optional and does not change the baseline translation.
++    if (options & 16) {
++        std::vector<uint32_t> decorations;
++        std::unordered_set<uint32_t> already;
++        size_t annotation_offset=0;
++        for (auto ins : code) {
++            if (ins.opCode()==spv::OpDecorate) {
++                if (!annotation_offset) annotation_offset=ins.offset();
++                if (ins.arg(2)==spv::DecorationNoContraction) already.insert(ins.arg(1));
++            }
++        }
++        for (auto ins : code) {
++            switch(ins.opCode()) {
++                case spv::OpFAdd: case spv::OpFSub: case spv::OpFMul: case spv::OpFDiv:
++                case spv::OpVectorTimesScalar: case spv::OpMatrixTimesScalar:
++                    if (already.insert(ins.arg(2)).second) {
++                        decorations.push_back((3u<<16)|spv::OpDecorate);
++                        decorations.push_back(ins.arg(2));
++                        decorations.push_back(spv::DecorationNoContraction);
++                    }
++                    break;
++                default: break;
++            }
++        }
++        if (annotation_offset && !decorations.empty()) {
++            const auto* words=code.data();
++            std::vector<uint32_t> modified(words,words+annotation_offset);
++            modified.insert(modified.end(),decorations.begin(),decorations.end());
++            modified.insert(modified.end(),words+annotation_offset,words+code.size()/sizeof(uint32_t));
++            const auto* bytes=reinterpret_cast<const uint8_t*>(modified.data());
++            return {bytes,bytes+modified.size()*sizeof(uint32_t)};
++        }
++    }
++    // Downgrade the module from the Vulkan memory model to the legacy GLSL450 model.
++    // DXVK always emits OpMemoryModel Logical Vulkan with NonPrivate/MakeAvailable/
++    // MakeVisible availability-visibility operands on threadgroup-shared-memory accesses
++    // and workgroup control barriers. Turnip on the Adreno 830 mishandles those semantics
++    // in the mip-pyramid motion-search shaders (mipmaps, beta), which poisons the temporal
++    // history once the feedback loop is primed. Under GLSL450 the plain workgroup barrier
++    // provides availability and visibility implicitly, which is the form every pre-memory-
++    // model driver relied on. The transform is a straight structural edit: it never changes
++    // the computation, only the memory-model annotations.
++    if (options & 512) {
++        const uint32_t* words = code.data();
++        const size_t count = code.size() / sizeof(uint32_t);
++        std::vector<uint32_t> out;
++        out.reserve(count);
++        // Copy the 5-word SPIR-V header unchanged.
++        if (count < 5)
++            return {reinterpret_cast<const uint8_t*>(words),
++                    reinterpret_cast<const uint8_t*>(words) + code.size()};
++        out.insert(out.end(), words, words + 5);
++
++        constexpr uint32_t kAvailVisibleSemantics =
++            uint32_t(spv::MemorySemanticsMakeAvailableMask) |
++            uint32_t(spv::MemorySemanticsMakeVisibleMask) |
++            uint32_t(spv::MemorySemanticsOutputMemoryMask);
++        constexpr uint32_t kNonPrivateOrMake =
++            uint32_t(spv::MemoryAccessNonPrivatePointerMask) |
++            uint32_t(spv::MemoryAccessMakePointerAvailableMask) |
++            uint32_t(spv::MemoryAccessMakePointerVisibleMask);
++
++        // First pass: collect the barrier-semantics constant ids so their OpConstant values
++        // can be stripped of the Make*/Output bits. These constants are only used as the
++        // memory-semantics operand of OpControlBarrier/OpMemoryBarrier.
++        std::unordered_set<uint32_t> semanticsConstants;
++        for (size_t i = 5; i < count;) {
++            const uint32_t word = words[i];
++            const uint32_t len = word >> spv::WordCountShift;
++            const uint16_t op = static_cast<uint16_t>(word & spv::OpCodeMask);
++            if (len == 0) break;
++            if (op == spv::OpControlBarrier && len >= 4)
++                semanticsConstants.insert(words[i + 3]);
++            else if (op == spv::OpMemoryBarrier && len >= 3)
++                semanticsConstants.insert(words[i + 2]);
++            i += len;
++        }
++
++        for (size_t i = 5; i < count;) {
++            const uint32_t word = words[i];
++            const uint32_t len = word >> spv::WordCountShift;
++            const uint16_t op = static_cast<uint16_t>(word & spv::OpCodeMask);
++            if (len == 0 || i + len > count) {
++                out.insert(out.end(), words + i, words + count);
++                break;
++            }
++
++            // Drop the Vulkan memory model capability declaration entirely.
++            if (op == spv::OpCapability && len == 2 &&
++                words[i + 1] == spv::CapabilityVulkanMemoryModel) {
++                i += len;
++                continue;
++            }
++
++            std::vector<uint32_t> ins(words + i, words + i + len);
++
++            if (op == spv::OpMemoryModel && len == 3) {
++                ins[2] = spv::MemoryModelGLSL450;
++            } else if (op == spv::OpConstant && len == 4 &&
++                       semanticsConstants.count(ins[2])) {
++                // Strip Make*/Output bits from the barrier-semantics constant value.
++                ins[3] &= ~kAvailVisibleSemantics;
++            } else if (op == spv::OpStore || op == spv::OpLoad) {
++                // The memory-operand word, if present, is the first trailing operand:
++                // index 3 for OpStore (ptr, value), index 4 for OpLoad (type, result, ptr).
++                const uint32_t base = (op == spv::OpStore) ? 3u : 4u;
++                if (len > base) {
++                    uint32_t mask = ins[base];
++                    // Remove any Make* id operands this access carries, then clear the
++                    // NonPrivate/Make* bits. Only NonPrivatePointer occurs in practice.
++                    uint32_t trailing = 0;
++                    if (mask & spv::MemoryAccessMakePointerAvailableMask) ++trailing;
++                    if (mask & spv::MemoryAccessMakePointerVisibleMask) ++trailing;
++                    mask &= ~kNonPrivateOrMake;
++                    if (mask == 0) {
++                        // No remaining operands: drop the mask word and its trailing ids.
++                        ins.erase(ins.begin() + base, ins.begin() + base + 1 + trailing);
++                        ins[0] = (static_cast<uint32_t>(ins.size()) << spv::WordCountShift) | op;
++                    } else {
++                        ins[base] = mask;
++                        // Drop only the trailing Make* ids; keep remaining operand bits.
++                        if (trailing && base + 1 + trailing <= ins.size()) {
++                            ins.erase(ins.begin() + base + 1, ins.begin() + base + 1 + trailing);
++                            ins[0] = (static_cast<uint32_t>(ins.size()) << spv::WordCountShift) | op;
++                        }
++                    }
++                }
++            }
++
++            out.insert(out.end(), ins.begin(), ins.end());
++            i += len;
++        }
++
++        const auto* bytes = reinterpret_cast<const uint8_t*>(out.data());
++        return {bytes, bytes + out.size() * sizeof(uint32_t)};
++    }
++
+     // return the new bytecode
+     std::vector<uint8_t> spirvBytecode(code.size());
+     std::copy_n(reinterpret_cast<uint8_t*>(code.data()),

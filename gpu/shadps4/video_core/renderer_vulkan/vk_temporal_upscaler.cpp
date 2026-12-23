@@ -387,7 +387,13 @@ bool TemporalUpscaler::OnFrameStart() {
     // The guest's startup resolution patch remains in effect until restart. Keep the FSR
     // model at the applied preset while the menu saves the requested one for run.sh.
     // Velocity mode (Uncharted) runs at the game's own size: anti-aliasing (Native AA) only.
-    const int preset = camera_motion.VelocityMode() ? 0 : BbSettings::RenderPreset();
+    // BB_VELOCITY_UPSCALE=1 (trial): the scaled presets' reduced scene targets there too.
+    static const bool velocity_upscale = [] {
+        const char* value = std::getenv("BB_VELOCITY_UPSCALE");
+        return value && std::atoi(value) != 0;
+    }();
+    const int preset =
+        camera_motion.VelocityMode() && !velocity_upscale ? 0 : BbSettings::RenderPreset();
     if (applied_preset != preset || settings.upscaler == BbSettings::UpscalerOff) failed = false;
     const bool active = Active();
     const bool jitter_on = active && settings.jitter && !BbToggle::Disabled(1u << 25);
@@ -1098,7 +1104,7 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
     const auto& settings = BbSettings::Get();
     const std::array<float, 3> params{settings.reactive_scale, settings.reactive_max,
                                       settings.reactive_threshold};
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([=, recorder = &scheduler](vk::CommandBuffer cmdbuf) {
         const vk::ImageMemoryBarrier2 to_write{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eNone,
@@ -1130,7 +1136,7 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
              .descriptorType = vk::DescriptorType::eStorageImage,
              .pImageInfo = &mask_info},
         }};
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        recorder->BindHostPipeline(cmdbuf, vk::PipelineBindPoint::eCompute, pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
                                     writes);
         cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0,

@@ -14,6 +14,7 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "bbport_overlay.h"
+#include "bbport_settings.h"
 #include "bbport_present_unlock.h"
 #include "bbport_submit_stats.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
@@ -171,6 +172,9 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 }
 
 Presenter::~Presenter() {
+#ifdef __ANDROID__
+    lossless.reset();
+#endif
     rasterizer->GetUpscaler().SetFrameGenerator(nullptr);
 
     draw_scheduler.Finish();
@@ -805,6 +809,69 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // spaced over the interval between the game's frames (the generated ones belong to the
     // time before this frame). A frame shown again has none.
     u32 generated = is_reusing_frame ? 0 : frame->generated_count;
+#ifdef __ANDROID__
+    auto& settings = BbSettings::Get();
+    const bool requested = settings.frame_gen == BbSettings::FrameGenLsfg;
+    const u32 mult = std::clamp(settings.frame_gen_multiplier.load(), 2, 4);
+    const float flow = settings.lsfg_flow_scale.load();
+    const bool performance = settings.lsfg_performance.load();
+    if (!requested || (lossless && (lossless_multiplier != mult || lossless_flow != flow ||
+                                    lossless_performance != performance))) {
+        lossless.reset();
+        lossless_active = false;
+    }
+    // Developer-only static reference test: run each translator configuration on the
+    // actual app's selected Vulkan driver, before starting ordinary LSFG playback.
+    static const bool diagnose = std::getenv("BB_LSFG_DXBC_DIAGNOSTIC") != nullptr;
+    static unsigned diagnostic_index = 0;
+    static int diagnostic_winner = -1;
+    static const bool trace_stages = std::getenv("BB_LSFG_TRACE_STAGES") != nullptr;
+    constexpr std::array<unsigned,8> all_diagnostics{0,4,8,16,32,64,128,256};
+    constexpr std::array<unsigned,1> stage_diagnostics{1024};
+    const std::span<const unsigned> diagnostic_options = trace_stages ?
+        std::span<const unsigned>{stage_diagnostics} : std::span<const unsigned>{all_diagnostics};
+    constexpr unsigned kEngineModifierBits = 64|128|256;
+    bool run_lsfg = requested;
+    if (diagnose && requested && !is_reusing_frame && is_game_frame &&
+        frame->width == 960 && frame->height == 540 &&
+        diagnostic_index < diagnostic_options.size()) {
+        const unsigned option=diagnostic_options[diagnostic_index++];
+        if(LosslessFrameGenerator::RunStaticDiagnostic(instance,present_scheduler,option) &&
+           diagnostic_winner < 0 && (option & kEngineModifierBits) == 0)
+            diagnostic_winner=int(option);
+        run_lsfg=false;
+        if(diagnostic_index==diagnostic_options.size()) {
+            std::printf("LSFG static diagnostic winner=%d\n",diagnostic_winner);
+            if(diagnostic_winner>=0 && !trace_stages) {
+                const auto selected=std::to_string(unsigned(diagnostic_winner) & ~0x1C0u);
+                setenv("BB_LSFG_DXBC_OPTIONS",selected.c_str(),1);
+            } else {
+                settings.frame_gen_problem=trace_stages ? "Stage trace complete; see log" :
+                    "DXBC static-image comparison failed; see log";
+                settings.frame_gen=BbSettings::FrameGenOff;
+            }
+        }
+    } else if(diagnose && diagnostic_index < diagnostic_options.size()) {
+        run_lsfg=false;
+    }
+    if (run_lsfg && !is_reusing_frame && is_game_frame && !frame->is_hdr) {
+        if (!lossless_active) {
+            lossless = std::make_unique<LosslessFrameGenerator>(instance);
+            lossless_multiplier = mult;
+            lossless_flow = flow;
+            lossless_performance = performance;
+            lossless_active = true;
+        }
+        EnsureGenerated(frame);
+        if (frame->generated[0].image) {
+            std::array<vk::Image, FrameGenerator::MaxGenerated> images{};
+            for (u32 i = 0; i < images.size(); ++i) images[i] = frame->generated[i].image;
+            const int count = lossless->Generate(present_scheduler, frame->image,
+                frame->ready_semaphore, frame->ready_tick, frame->width, frame->height, mult, images);
+            generated = count > 0 ? u32(count) : 0;
+        }
+    }
+#endif
     const auto start = std::chrono::steady_clock::now();
     if (!is_reusing_frame && is_game_frame) {
         const double ms =
@@ -827,6 +894,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         generated = 0;
     }
     const auto wait_until = [](std::chrono::steady_clock::time_point at) {
+#ifdef __ANDROID__
+        if (BbSettings::Get().frame_gen == BbSettings::FrameGenLsfg) {
+            std::this_thread::sleep_until(at);
+            return;
+        }
+#endif
         // The system sleep is coarse: sleep most of the way, then spin.
         constexpr auto spin = std::chrono::microseconds(1500);
         const auto now = std::chrono::steady_clock::now();
@@ -845,7 +918,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             }
             wait_until(start + step * shown);
         }
-        PresentImage(frame, frame->generated[shown].image, false);
+        if (!PresentImage(frame, frame->generated[shown].image, false)) break;
     }
     if (shown && !behind()) {
         wait_until(start + step * shown);
@@ -855,6 +928,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     const u64 latency_id = game_frame ? LowLatency::TakeGameFrame() : 0;
     const bool presented = PresentImage(frame, frame->image, true, latency_id);
     if (game_frame) {
+        BbOverlay::NoteFrameBatch(shown, presented);
         LowLatency::GameFramePresented();
     }
     if (!presented) {

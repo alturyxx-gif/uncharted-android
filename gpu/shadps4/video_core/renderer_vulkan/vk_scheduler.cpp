@@ -101,6 +101,17 @@ void Scheduler::ReportStall() {
 
 Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+    const char* skip_pipelines = std::getenv("BB_SKIP_SAME_PIPELINE");
+#ifdef __ANDROID__
+    const bool skip_default = true;
+#else
+    const bool skip_default = false;
+#endif
+    const bool skip = skip_pipelines ? skip_pipelines[0] != '0' : skip_default;
+    const char* graphics = std::getenv("BB_SKIP_GRAPHICS_PIPELINE_BINDS");
+    const char* compute = std::getenv("BB_SKIP_COMPUTE_PIPELINE_BINDS");
+    skip_graphics_pipeline_binds = skip && !(graphics && graphics[0] == '0');
+    skip_compute_pipeline_binds = skip && !(compute && compute[0] == '0');
     {
         std::scoped_lock lk{g_recent_mutex};
         g_schedulers.emplace_back(this, &instance);
@@ -294,11 +305,12 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     };
 
     if (!recording_threaded) {
+        recorded_pipeline_binds.Invalidate(vk::PipelineBindPoint::eGraphics);
         current_cmdbuf.beginRendering(rendering_info);
         return;
     }
     // The attachment infos live on this stack frame: the recorded closure keeps copies.
-    Record([info = rendering_info, color_attachments, depth_attachment,
+    Record([this, info = rendering_info, color_attachments, depth_attachment,
             stencil_attachment](vk::CommandBuffer cmdbuf) mutable {
         info.pColorAttachments = color_attachments.data();
         if (info.pDepthAttachment) {
@@ -307,6 +319,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         if (info.pStencilAttachment) {
             info.pStencilAttachment = &stencil_attachment;
         }
+        recorded_pipeline_binds.Invalidate(vk::PipelineBindPoint::eGraphics);
         cmdbuf.beginRendering(info);
     });
 }
@@ -322,7 +335,47 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         have_last_ended = true;
         last_end_caller = __builtin_return_address(0);
     }
-    Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+    Record([this](vk::CommandBuffer cmdbuf) {
+        recorded_pipeline_binds.Invalidate(vk::PipelineBindPoint::eGraphics);
+        cmdbuf.endRendering();
+    });
+}
+
+void Scheduler::BindGuestPipeline(vk::CommandBuffer cmdbuf, vk::PipelineBindPoint point,
+                                  vk::Pipeline pipeline, bool force) {
+    const bool graphics = point == vk::PipelineBindPoint::eGraphics;
+    const bool enabled = graphics ? skip_graphics_pipeline_binds : skip_compute_pipeline_binds;
+    bool same = false;
+    if (enabled || bbp_detail) {
+        // Only the deferred recorder has exclusive access to this command stream. A direct
+        // caller may have a raw handle and may issue binds we cannot observe.
+        if (recording_thread_slot.IsCurrent()) {
+            same = recorded_pipeline_binds.Observe(point, pipeline);
+        } else {
+            recorded_pipeline_binds.Invalidate(point);
+        }
+    }
+    const bool skip = enabled && same && !force;
+    if (bbp_detail) {
+        if (graphics) {
+            BBP_ADD(graphics_pipeline_binds, 1);
+            if (same) BBP_ADD(graphics_pipeline_rebind_candidates, 1);
+            if (skip) BBP_ADD(graphics_pipeline_binds_skipped, 1);
+        } else {
+            BBP_ADD(compute_pipeline_binds, 1);
+            if (same) BBP_ADD(compute_pipeline_rebind_candidates, 1);
+            if (skip) BBP_ADD(compute_pipeline_binds_skipped, 1);
+        }
+    }
+    if (!skip) {
+        cmdbuf.bindPipeline(point, pipeline);
+    }
+}
+
+void Scheduler::BindHostPipeline(vk::CommandBuffer cmdbuf, vk::PipelineBindPoint point,
+                                 vk::Pipeline pipeline) {
+    recorded_pipeline_binds.Invalidate(point);
+    cmdbuf.bindPipeline(point, pipeline);
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {
@@ -616,6 +669,7 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
     BbOwnerWait::helper_thread = true; // g2-arm64: writes fence labels (RecorderFences)
     on_recorder_thread = true;
+    recording_thread_slot.SetCurrent();
     while (true) {
         // Spin briefly before sleeping: the next chunk usually follows within microseconds,
         // and a sleeping recorder costs the GPU thread a wake-up syscall per kick. With few
@@ -754,6 +808,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
+    recorded_pipeline_binds.Reset();
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -938,6 +993,7 @@ void Scheduler::SubmitRecorded(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 s
     Check(current_cmdbuf.begin(vk::CommandBufferBeginInfo{
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
     }));
+    recorded_pipeline_binds.Reset();
     steps.Step("begin");
     deferred_submits_done.fetch_add(1, std::memory_order_release);
 }
@@ -946,9 +1002,11 @@ void Scheduler::QueueSubmit(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 sign
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
 
-    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
+    static constexpr std::array<vk::PipelineStageFlags, 4> wait_stage_masks = {
         vk::PipelineStageFlagBits::eAllCommands,
         vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::PipelineStageFlagBits::eAllCommands,
+        vk::PipelineStageFlagBits::eAllCommands,
     };
 
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {

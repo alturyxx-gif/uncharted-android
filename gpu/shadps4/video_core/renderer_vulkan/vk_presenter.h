@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
 #include "video_core/renderer_vulkan/host_passes/present_rotate_pass.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
+#include "video_core/renderer_vulkan/vk_lsfg.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -173,6 +174,13 @@ private:
     /// bbport: frame generation, and the interval of the game's frames its frames are paced
     /// in (present thread).
     std::unique_ptr<FrameGenerator> frame_generator;
+#ifdef __ANDROID__
+    std::unique_ptr<LosslessFrameGenerator> lossless;
+    u32 lossless_multiplier{};
+    float lossless_flow{};
+    bool lossless_performance{};
+    bool lossless_active{};
+#endif
     /// The game's picture before its UI, through the same passes as the frame.
     Frame hudless_frame{};
     std::chrono::steady_clock::time_point last_game_present{};

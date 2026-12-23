@@ -83,6 +83,7 @@ float base_scale = 1.0f;
 // Present rate for the FPS counter.
 std::chrono::steady_clock::time_point last_present{};
 float frame_ms_avg = 0.0f, last_present_ms = 0.0f;
+float native_fps = 0.0f, generated_fps = 0.0f;
 
 void SetOpen(bool value) {
     if (menu_open.exchange(value) == value) {
@@ -370,11 +371,12 @@ void Menu() {
 
     ImGui::SeparatorText("Frame generation");
     static const char* frame_gens[] = {"Off", "FSR 3 (any GPU)",
-                                       "DLSS (NVIDIA RTX 40/50)"};
+                                       "DLSS (NVIDIA RTX 40/50)", "Lossless Scaling (Android)"};
     const int frame_gen = s.frame_gen;
     if (ImGui::BeginCombo("Frame generation", frame_gens[frame_gen])) {
         for (int i = 0; i < BbSettings::FrameGenCount; ++i) {
-            const bool supported = i != BbSettings::FrameGenDlss || s.dlssg_max_multiplier > 1;
+            const bool supported = i != BbSettings::FrameGenLsfg &&
+                (i != BbSettings::FrameGenDlss || s.dlssg_max_multiplier > 1);
             ImGui::BeginDisabled(!supported);
             if (ImGui::Selectable(frame_gens[i], i == frame_gen)) {
                 Store(s.frame_gen, i, true);
@@ -541,6 +543,8 @@ void FpsCounter() {
                 : s.upscaler == BbSettings::UpscalerXess ? "XeSS"
                                                          : "",
                 latency ? "  " : "", latency ? latency : "");
+    if (s.frame_gen == BbSettings::FrameGenLsfg)
+        ImGui::Text("%.0f native + %.0f generated", native_fps, generated_fps);
     ImGui::End();
 }
 
@@ -1245,6 +1249,23 @@ static void StartMemoryLog() {
                         (unsigned long long)BbStats::arena_allocations.load(), protects_per_s);
         }
     }).detach();
+}
+
+void NoteFrameBatch(unsigned generated, bool presented) {
+    const auto now = std::chrono::steady_clock::now();
+    static auto start = now;
+    static unsigned real = 0, intermediate = 0;
+    real += presented;
+    intermediate += generated;
+    const float elapsed = std::chrono::duration<float>(now-start).count();
+    if (elapsed >= 1.0f) {
+        native_fps = real / elapsed;
+        generated_fps = intermediate / elapsed;
+        if (BbSettings::Get().frame_gen == BbSettings::FrameGenLsfg)
+            std::printf("LSFG presents: %.1f native + %.1f generated/s\n", native_fps, generated_fps);
+        start = now;
+        real = intermediate = 0;
+    }
 }
 
 void NotePresent() {

@@ -102,7 +102,7 @@ public class Launcher extends Activity {
         {"1920x1080", "1920x1080", "The game's own size: no byte patches, and the slowest by far."},
     };
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "sce_sys/param.sfo"};
-    private static final int PICK_FOLDER = 1, PICK_DRIVER = 2, PICK_AOT = 3;
+    private static final int PICK_FOLDER = 1, PICK_DRIVER = 2, PICK_AOT = 3, PICK_LOSSLESS = 4;
     /** Where driver packages are downloaded from: the GitHub releases of the community Turnip
      *  builds (the zips the Android emulators share: meta.json and the driver library). */
     private static final String[] DRIVER_SOURCES = {
@@ -678,6 +678,31 @@ public class Launcher extends Activity {
         showFps = toggle(graphics, "Show the frame rate", "show_fps", false);
         uncapped = toggle(graphics, "Show frames as soon as they are ready (up to the display's refresh rate)", "uncapped", true);
 
+        LinearLayout frameGen = card(root, "Frame generation");
+        String fg = iniGet("frame_gen");
+        chips(frameGen, new String[][] {{"off", "Off"}, {"fsr3", "FSR 3"}, {"lsfg", "Lossless Scaling"}},
+              fg == null ? "off" : fg, tag -> iniPut("frame_gen", tag));
+        String multiplier = iniGet("frame_gen_multiplier");
+        chips(frameGen, new String[][] {{"2", "2x"}, {"3", "3x"}, {"4", "4x"}},
+              multiplier == null ? "2" : multiplier, tag -> iniPut("frame_gen_multiplier", tag));
+        String flow = iniGet("lsfg_flow_scale");
+        label(frameGen, "Optical flow scale");
+        chips(frameGen, new String[][] {{"0.25", "25%"}, {"0.50", "50%"}, {"0.75", "75%"}, {"1.00", "100%"}},
+              flow == null ? "0.75" : flow, tag -> iniPut("lsfg_flow_scale", tag));
+        label(frameGen, "Lossless Scaling model");
+        String performance = iniGet("lsfg_performance");
+        chips(frameGen, new String[][] {{"1", "Performance"}, {"0", "Quality"}},
+              "0".equals(performance) ? "0" : "1", tag -> iniPut("lsfg_performance", tag));
+        note(frameGen, new File(getFilesDir(), "Lossless.dll").isFile()
+            ? "Lossless.dll imported" : "Import Lossless.dll from your own copy of Lossless Scaling.");
+        button(frameGen, "Import Lossless.dll", v -> {
+            if (busy) return;
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            startActivityForResult(pick, PICK_LOSSLESS);
+        });
+
         LinearLayout driverCard = card(root, "Vulkan driver");
         driverList = new LinearLayout(this);
         driverList.setOrientation(LinearLayout.VERTICAL);
@@ -730,14 +755,14 @@ public class Launcher extends Activity {
         });
         button(nativeCpu, "Clear imported library", v -> {
             if (busy) return;
-            new android.app.AlertDialog.Builder(this).setTitle("Clear AOT library")
+            new android.app.AlertDialog.Builder(this).setTitle("Clear AOT library (shared sizes too)")
                 .setItems(new String[] {"Uncharted 1", "Uncharted 2", "Uncharted 3"}, (dialog, which) -> {
                     String gameId = "u" + (which + 1);
                     try { AotLibrary.clear(this, gameId, chosenResolution()); refreshAotStatus(); status("Cleared " + gameId.toUpperCase(Locale.ROOT) + " AOT library"); }
                     catch (IOException e) { status("AOT clear failed: " + e.getMessage()); }
                 }).setNegativeButton("Cancel", null).show();
         });
-        note(nativeCpu, "For now, AOT uses locally compiled CUSA02320 1.02 packages at 960x540 or 1280x720 on Snapdragon 8 Elite. "
+        note(nativeCpu, "For now, AOT uses locally compiled CUSA02320 1.02 packages on Snapdragon 8 Elite. Universal packages support 360p, 540p and 720p. All-resolution bundles also include native 1080p. "
                         + "Import the package for each game. Missing or incompatible packages stop AOT startup.");
 
         LinearLayout advanced = collapsible(root, "Advanced", "advanced_open");
@@ -863,6 +888,51 @@ public class Launcher extends Activity {
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == PICK_LOSSLESS) {
+            final Uri uri = data.getData();
+            busy = true;
+            status("Importing Lossless.dll ...");
+            new Thread(() -> {
+                File target = new File(getFilesDir(), "Lossless.dll");
+                File partial = null;
+                String message;
+                try {
+                    partial = File.createTempFile("lossless-", ".partial", getFilesDir());
+                    try (InputStream in = getContentResolver().openInputStream(uri);
+                         java.io.FileOutputStream out = new java.io.FileOutputStream(partial)) {
+                        if (in == null) throw new IOException("Could not open selected file");
+                        byte[] buffer = new byte[65536];
+                        long size = 0;
+                        int n;
+                        while ((n = in.read(buffer)) != -1) {
+                            size += n;
+                            if (size > 64L * 1024 * 1024) throw new IOException("DLL exceeds 64 MiB");
+                            out.write(buffer, 0, n);
+                        }
+                        out.getFD().sync();
+                    }
+                    try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(partial, "r")) {
+                        if (file.length() < 64 || file.readUnsignedShort() != 0x4d5a)
+                            throw new IOException("Not a Windows PE DLL");
+                        file.seek(60);
+                        long pe = Integer.toUnsignedLong(Integer.reverseBytes(file.readInt()));
+                        if (pe > file.length() - 24) throw new IOException("Invalid PE header");
+                        file.seek(pe);
+                        if (file.readInt() != 0x50450000 || file.readUnsignedShort() != 0x6486)
+                            throw new IOException("Expected x86-64 Lossless.dll");
+                    }
+                    android.system.Os.rename(partial.getAbsolutePath(), target.getAbsolutePath());
+                    message = "Lossless.dll imported";
+                } catch (Exception e) {
+                    message = "Lossless.dll import failed: " + e.getMessage();
+                } finally {
+                    if (partial != null) partial.delete();
+                }
+                final String resultMessage = message;
+                runOnUiThread(() -> { busy = false; refresh(); status(resultMessage); });
+            }).start();
+            return;
+        }
         if (request == PICK_AOT) {
             Uri uri = data.getData();
             AtomicBoolean cancel = new AtomicBoolean();
@@ -1284,7 +1354,7 @@ public class Launcher extends Activity {
             if (made == null) {
                 if (below1080)
                     report.append(g[0].toUpperCase(Locale.ROOT)).append(": the resolution recipe does not fit this version of the executable, it runs at 1920x1080 without patches. ");
-            } else if (made.length > 24) {
+            } else if (made.length > 24 || "aot".equals(prefs.getString("native_cpu", "fex"))) {
                 File p = new File(files, "patches/" + g[0] + "-" + width + "x" + height + ".bin");
                 try (FileOutputStream o = new FileOutputStream(p)) {
                     o.write(made);

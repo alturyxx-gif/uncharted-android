@@ -21,6 +21,11 @@
 #include <cstring>
 #include <memory>
 #include <thread>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "bbport_tsc.h"
 
 #include "common/assert.h"
@@ -44,7 +49,7 @@ public:
         thread.request_stop();
         published.fetch_add(0, std::memory_order_seq_cst);
         wake.fetch_add(1, std::memory_order_seq_cst);
-        wake.notify_one();
+        FutexWake(wake);
     }
 
     /// True on the draw recording thread.
@@ -133,7 +138,7 @@ public:
                 if (!(consumed.load(std::memory_order_seq_cst) == head &&
                       !held_work.load(std::memory_order_seq_cst))) {
                     ++drain_sleeps;
-                    drain_wake.wait(seen, std::memory_order_seq_cst);
+                    FutexWait(drain_wake, seen);
                 }
                 drain_sleeping.store(false, std::memory_order_relaxed);
                 continue;
@@ -195,11 +200,31 @@ public:
 
 
 private:
+    // Sleep and wake without libc++'s atomic::wait, which polls with a clock read per round
+    // before it sleeps (about 1% of the CPU samples on the draw recording thread).
+    static void FutexWait(std::atomic<u32>& word, u32 seen) noexcept {
+#ifdef __linux__
+        static_assert(sizeof(word) == sizeof(u32));
+        while (word.load(std::memory_order_seq_cst) == seen) {
+            syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+        }
+#else
+        word.wait(seen, std::memory_order_seq_cst);
+#endif
+    }
+    static void FutexWake(std::atomic<u32>& word) noexcept {
+#ifdef __linux__
+        syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+#else
+        word.notify_one();
+#endif
+    }
+
     void Publish(u64 position) {
         published.store(position, std::memory_order_seq_cst);
         if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
-            wake.notify_one();
+            FutexWake(wake);
         }
     }
 
@@ -267,7 +292,7 @@ private:
                         sleeping.store(true, std::memory_order_seq_cst);
                         if (published.load(std::memory_order_seq_cst) == at &&
                             !stop.stop_requested()) {
-                            wake.wait(seen, std::memory_order_seq_cst);
+                            FutexWait(wake, seen);
                         }
                         sleeping.store(false, std::memory_order_relaxed);
                     }
@@ -307,7 +332,7 @@ private:
             !held_work.load(std::memory_order_seq_cst)) {
             drain_sleeping.store(false, std::memory_order_relaxed);
             drain_wake.fetch_add(1, std::memory_order_seq_cst);
-            drain_wake.notify_one();
+            FutexWake(drain_wake);
         }
     }
 

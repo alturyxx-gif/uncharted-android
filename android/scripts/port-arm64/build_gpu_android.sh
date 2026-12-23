@@ -11,6 +11,9 @@
 #                  Snapdragon 8 Elite of the Galaxy S25 Ultra; such a build may not run elsewhere)
 #   GPU_LTO=ON     ThinLTO of libbbgpu (gpu/CMakeLists.txt BB_LTO)
 #   GPU_OPT=-O3    the optimization level (RelWithDebInfo keeps -g -DNDEBUG)
+#   GPU_PGO=generate|use  profile-guided LLVM instrumentation or optimization (default off)
+#   GPU_PGO_DIR=<dir>    directory containing merged.profdata for the use build
+#   GPU_JOBS=<n>        limit concurrent compile jobs (default: nproc)
 set -euo pipefail
 NDK=${NDK:-$HOME/android/android-ndk-r30}
 API=${API:-33}
@@ -44,6 +47,7 @@ cmake -S "$SRC/gpu" -B "$OUT" -G Ninja \
     -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS" \
     -DCMAKE_C_FLAGS_RELWITHDEBINFO="$OPT" -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="$OPT" \
     -DVulkan_INCLUDE_DIR="$P/include" -DBB_LTO="${GPU_LTO:-OFF}" -DBB_NET=OFF \
+    -DBB_PGO="${GPU_PGO:-off}" -DBB_PGO_DIR="${GPU_PGO_DIR:-$SRC/pgo}" \
     -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON "${DIRS[@]}"  # runtime_*: from the loader (or test stubs)
-cmake --build "$OUT" -j"$(nproc)" --target $TARGETS
+cmake --build "$OUT" -j"${GPU_JOBS:-$(nproc)}" --target $TARGETS
 ls -la "$OUT"/libbbgpu.so "$OUT"/scene-resolution-test 2>/dev/null || true

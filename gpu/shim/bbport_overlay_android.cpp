@@ -5,6 +5,7 @@
 // only what applies on Android (no DLSS, FSR 4 or XeSS). Opened with a swipe in from the right
 // edge, L3+R3 or Insert; closed with a tap outside it, the B button or its Close button.
 
+#include <cstring>
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
@@ -213,18 +214,46 @@ void AndroidMenu(float base_scale, float frame_ms, bool& keep_open) {
         ImGui::EndDisabled();
 
         Section("Frame generation");
-        static const char* frame_gens[] = {"Off", "FSR 3"};
-        int frame_gen = s.frame_gen == BbSettings::FrameGenFsr3 ? 1 : 0;
-        if (Segmented("framegen", frame_gen, frame_gens, 2)) {
-            Store(s.frame_gen, frame_gen ? BbSettings::FrameGenFsr3 : BbSettings::FrameGenOff);
+        static const char* frame_gens[] = {"Off", "FSR 3", "LSFG"};
+        int frame_gen = s.frame_gen == BbSettings::FrameGenLsfg ? 2 :
+                        s.frame_gen == BbSettings::FrameGenFsr3 ? 1 : 0;
+        if (Segmented("framegen", frame_gen, frame_gens, 3)) {
+            Store(s.frame_gen, frame_gen == 2 ? BbSettings::FrameGenLsfg :
+                frame_gen == 1 ? BbSettings::FrameGenFsr3 : BbSettings::FrameGenOff);
+        }
+        if (frame_gen == 2) {
+            static const char* multipliers[] = {"2x", "3x", "4x"};
+            int multiplier = s.frame_gen_multiplier.load() - 2;
+            if (Segmented("lsfg_multiplier", multiplier, multipliers, 3))
+                Store(s.frame_gen_multiplier, multiplier + 2);
+            Slider("Flow scale", s.lsfg_flow_scale, 0.25f, 1.0f);
+            Toggle("Performance model", s.lsfg_performance);
         }
         if (const char* problem = s.frame_gen_problem.load()) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.3f, 1.0f));
             ImGui::TextWrapped("%s", problem);
             ImGui::PopStyleColor();
-        } else if (frame_gen) {
+        } else if (frame_gen == 1) {
             ImGui::TextDisabled("One generated frame between two of the game's");
         }
+
+        // Only the effects the renderer switches live for Uncharted (bbport_settings.h).
+        Section("Effects");
+        static const struct { const char* key; const char* label; } effects[] = {
+            {"effect_ssao", "Ambient occlusion"},
+            {"effect_bloom", "Bloom"},
+            {"effect_dof", "Depth of field"},
+            {"effect_dynamic_shadows", "Dynamic light shadows"},
+            {"effect_sun_shadows", "Sun shadows and sunlight"},
+        };
+        for (const auto& effect : effects) {
+            for (int e = 0; e < BbSettings::EffectCount; ++e) {
+                if (std::strcmp(BbSettings::Effects[e].key, effect.key) == 0) {
+                    Toggle(effect.label, s.effects[e]);
+                }
+            }
+        }
+        Note("Untick to save GPU time. Motion blur is in the game's Options > Display.");
 
         Section("Frame rate limit");
         static const char* limits[] = {"30", "60", "120", "Off"};

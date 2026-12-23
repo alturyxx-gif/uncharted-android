@@ -31,6 +31,13 @@ else()
 endif()
 set(BB_PGO "off" CACHE STRING "Profile-guided optimization: off, generate, use")
 set(BB_PGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "Profile directory")
+if (NOT BB_PGO MATCHES "^(off|generate|use)$")
+    message(FATAL_ERROR "Invalid BB_PGO value: ${BB_PGO}")
+endif()
+if (BB_PGO STREQUAL "use" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"
+    AND NOT EXISTS "${BB_PGO_DIR}/merged.profdata")
+    message(FATAL_ERROR "Missing LLVM profile: ${BB_PGO_DIR}/merged.profdata")
+endif()
 if (BB_LTO)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT bb_ipo_ok OUTPUT bb_ipo_error)
@@ -437,6 +444,41 @@ target_include_directories(camera-motion-test PRIVATE shim shadps4 ${SHADER_INCL
 target_compile_options(camera-motion-test PRIVATE -UNDEBUG -fPIC)
 target_link_libraries(camera-motion-test PRIVATE bbgpu)
 add_dependencies(camera-motion-test host_shaders)
+
+set(PIPELINE_BIND_TEST_HEADERS)
+foreach(STAGE IN ITEMS comp frag)
+    set(TEST_SHADER ${CMAKE_CURRENT_SOURCE_DIR}/../tests/pipeline_bind_test.${STAGE})
+    set(TEST_HEADER ${CMAKE_CURRENT_BINARY_DIR}/include/pipeline_bind_test_${STAGE}.h)
+    string(TOUPPER ${STAGE} STAGE_SYMBOL)
+    add_custom_command(OUTPUT ${TEST_HEADER}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/include
+        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -o ${TEST_HEADER}
+                --vn PIPELINE_BIND_TEST_${STAGE_SYMBOL} ${TEST_SHADER}
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${TEST_HEADER}" -P ${SHADER_SRC}/AddShaderHeaderInclude.cmake
+        DEPENDS ${TEST_SHADER} VERBATIM)
+    list(APPEND PIPELINE_BIND_TEST_HEADERS ${TEST_HEADER})
+endforeach()
+add_executable(pipeline-bind-test EXCLUDE_FROM_ALL ../tests/test_pipeline_bind.cpp
+    ../tests/test_gpu_runtime_stubs.cpp ${PIPELINE_BIND_TEST_HEADERS})
+target_include_directories(pipeline-bind-test PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(pipeline-bind-test PRIVATE -UNDEBUG -fPIC)
+set_source_files_properties(../tests/test_pipeline_bind.cpp PROPERTIES
+    COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
+target_link_libraries(pipeline-bind-test PRIVATE bbgpu)
+add_dependencies(pipeline-bind-test host_shaders)
+
+if (ANDROID)
+    add_executable(lsfg-transport-test EXCLUDE_FROM_ALL ../tests/test_lsfg_transport.cpp
+        ../tests/test_gpu_runtime_stubs.cpp)
+    target_include_directories(lsfg-transport-test PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include)
+    target_compile_options(lsfg-transport-test PRIVATE -UNDEBUG -fPIC)
+    set_source_files_properties(../tests/test_lsfg_transport.cpp PROPERTIES
+        COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
+    target_link_options(lsfg-transport-test PRIVATE -Wl,--export-dynamic)
+    target_link_libraries(lsfg-transport-test PRIVATE bbgpu)
+    add_dependencies(lsfg-transport-test host_shaders)
+endif()
+
 
 # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.
 add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp

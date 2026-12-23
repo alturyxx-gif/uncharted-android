@@ -9,11 +9,11 @@
 #define ZoneScopedN(name)
 #define ZoneScopedC(color)
 #define ZoneScopedNC(name, color)
-#define ZoneText(text, size) ((void)(text), (void)(size))
+#define ZoneText(text, size) ((void)sizeof(text), (void)sizeof(size))
 #define ZoneName(text, size)
 #define FrameMark
 #define FrameMarkNamed(name)
-#define TracyMessageC(text, size, color) ((void)(text), (void)(size))
+#define TracyMessageC(text, size, color) ((void)sizeof(text), (void)sizeof(size))
 #define TracyMessageL(text)
 #define TracyAllocN(ptr, size, name) ((void)(ptr), (void)(size))
 #define TracyFreeN(ptr, name) ((void)(ptr))

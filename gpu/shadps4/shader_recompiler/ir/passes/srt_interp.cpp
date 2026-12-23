@@ -13,7 +13,7 @@
 // Runs of dword copies (`mov r10d, [rdi + a]; mov [rsi + b], r10d` with consecutive offsets: the
 // sharps of a table level and the bbport constant windows of 256 dwords) are one block copy.
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(BB_SRT_INTERP_TEST)
 
 #include <algorithm>
 #include <array>
@@ -38,7 +38,7 @@ extern "C" __thread sigjmp_buf* runtime_fault_recover; // ../src/runtime_memory.
 namespace Shader {
 namespace {
 
-enum class Kind : u8 { Mov, Add, Sub, Imul, And, Or, Xor, Shl, Shr, Cmp, Cmova, Cmovb, Dec, Neg, Not, Push, Pop, Ret, Copy };
+enum class Kind : u8 { Mov, Add, Sub, Imul, And, Or, Xor, Shl, Shr, Cmp, Cmova, Cmovb, Dec, Neg, Not, Push, Pop, Ret, Copy, Gather };
 
 constexpr u8 NoReg = 0xff;
 
@@ -59,13 +59,14 @@ struct Op {
     // A load that faulted: the destination gets 0 (shadPS4). A copy that faulted: not used any
     // more, its pairs run one by one.
     std::atomic<bool> zeroed{false};
-    // g2-arm64: a Mov whose load faulted reads 0 while the walk count is below this - not for
-    // good: a table the game freed or had not mapped yet is tried again after ZeroWalks walks.
+    // A faulting load reads zero temporarily, until this monotonic deadline in nanoseconds.
     std::atomic<u64> zero_until{0};
+    u32 table_index = 0; // Gather: first pair in Program::gather_offsets
     Operand ops[3];
     Op(Kind k, u8 n) : kind{k}, count{n} {}
     Op(Op&& o) noexcept
-        : kind{o.kind}, count{o.count}, zeroed{o.zeroed.load()}, zero_until{o.zero_until.load()} {
+        : kind{o.kind}, count{o.count}, zeroed{o.zeroed.load()}, zero_until{o.zero_until.load()},
+          table_index{o.table_index} {
         std::memcpy(ops, o.ops, sizeof(ops));
     }
 };
@@ -73,14 +74,17 @@ struct Op {
 struct Program {
     uintptr_t key = 0; // the walker
     std::vector<Op> ops;
+    std::vector<std::array<s64, 2>> gather_offsets; // source and destination byte offsets
     bool supported = true;
     u32 copies = 0, copy_dwords = 0, single_ops = 0; // per walk, for BB_SRT_STATS
+    u32 gathers = 0, gather_dwords = 0;
     u32 flat_bytes = 0; // bytes of the flat buffer it writes (BB_SRT_CHECK); 0: not checked
 };
 
 struct Settings {
     bool fex = std::getenv("BB_SRT_FEX") != nullptr;
     bool copies = !(std::getenv("BB_SRT_COPY") && std::getenv("BB_SRT_COPY")[0] == '0');
+    bool gathers = !(std::getenv("BB_SRT_GATHER") && std::getenv("BB_SRT_GATHER")[0] == '0');
     bool check = std::getenv("BB_SRT_CHECK") != nullptr;
     bool stats = std::getenv("BB_SRT_STATS") != nullptr;
 };
@@ -210,7 +214,8 @@ bool IsCopyStore(const Op& op, u8 reg, u8 src_base) {
            s.type == Operand::Reg && s.size == 4 && s.reg == reg;
 }
 
-// Puts a Copy before each run of two or more copy pairs with consecutive offsets.
+// Puts a Copy before consecutive pairs or a Gather before scattered pairs. The original
+// pairs remain available for fault recovery and differential checking.
 void FuseCopies(Program& p) {
     auto& in = p.ops;
     std::vector<Op> out;
@@ -234,17 +239,43 @@ void FuseCopies(Program& p) {
                 }
                 ++pairs;
             }
+            bool gather = false;
+            if (pairs == 1 && GetSettings().gathers) {
+                while (i + 2 * pairs + 1 < in.size()) {
+                    const Op& load = in[i + 2 * pairs];
+                    const Op& store = in[i + 2 * pairs + 1];
+                    if (!IsCopyLoad(load) || load.ops[0].reg != reg ||
+                        load.ops[1].base != src.base || !IsCopyStore(store, reg, src.base) ||
+                        store.ops[0].base != dst.base) {
+                        break;
+                    }
+                    ++pairs;
+                }
+                gather = pairs >= 2;
+            }
             if (pairs >= 2) {
-                Op copy{Kind::Copy, 3};
+                Op copy{gather ? Kind::Gather : Kind::Copy, 3};
                 copy.ops[0] = dst;
                 copy.ops[1] = src;
                 copy.ops[2].type = Operand::Reg;
                 copy.ops[2].reg = reg;
                 copy.ops[2].size = 4;
                 copy.ops[2].value = static_cast<s64>(pairs);
+                if (gather) {
+                    copy.table_index = static_cast<u32>(p.gather_offsets.size());
+                    copy.ops[0].value = 0;
+                    copy.ops[1].value = 0;
+                    for (size_t k = 0; k < pairs; ++k) {
+                        p.gather_offsets.push_back({in[i + 2 * k].ops[1].value,
+                                                    in[i + 2 * k + 1].ops[0].value});
+                    }
+                    ++p.gathers;
+                    p.gather_dwords += static_cast<u32>(pairs);
+                } else {
+                    ++p.copies;
+                    p.copy_dwords += static_cast<u32>(pairs);
+                }
                 out.push_back(std::move(copy));
-                ++p.copies;
-                p.copy_dwords += static_cast<u32>(pairs);
             }
         }
         const size_t end = i + (pairs >= 2 ? 2 * pairs : 1);
@@ -370,13 +401,32 @@ inline void Write(const Operand& o, State& s, u64 v) {
 
 // current_op: the op running, for the fault handler. On the caller's stack: a thread_local
 // cost a call to the dynamic TLS resolver per op.
-// g2-arm64: walks of every walker, counted; a faulting load's zero expires after ZeroWalks of them
-// (~20 ms at the chase's 200k walks/s).
-std::atomic<u64> g_walks{0};
-constexpr u64 ZeroWalks = 4096;
+// The normal path never reads a clock and never writes shared state. The former global walk
+// counter bounced between the GPU command thread and all speculative preparation workers.
+constexpr u64 ZeroDurationNs = 20'000'000;
+
+u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+bool LoadTemporarilyZeroed(Op& op) {
+    u64 deadline = op.zero_until.load(std::memory_order_relaxed);
+    if (deadline == 0) {
+        return false;
+    }
+    const u64 now = NowNs();
+    while (deadline != 0 && deadline <= now) {
+        // A simultaneous fault may have extended the deadline; do not clear that update.
+        if (op.zero_until.compare_exchange_weak(deadline, 0, std::memory_order_relaxed)) {
+            return false;
+        }
+    }
+    return deadline != 0;
+}
 
 void Execute(Program& p, const u32* user_data, u32* flat_dst, bool copies,
-             volatile size_t& current_op, u64 walk) {
+             volatile size_t& current_op) {
     u64 stack[64];
     State s{};
     s.r[7] = reinterpret_cast<u64>(user_data); // rdi
@@ -390,7 +440,7 @@ void Execute(Program& p, const u32* user_data, u32* flat_dst, bool copies,
         const u8 size = d.type == Operand::None ? 8 : d.size;
         switch (op.kind) {
         case Kind::Mov:
-            Write(d, s, op.zero_until.load(std::memory_order_relaxed) > walk ? 0 : Read(a, s, size));
+            Write(d, s, LoadTemporarilyZeroed(op) ? 0 : Read(a, s, size));
             break;
         case Kind::Add: Write(d, s, Read(d, s, size) + Read(a, s, size)); break;
         case Kind::Sub: Write(d, s, Read(d, s, size) - Read(a, s, size)); break;
@@ -447,6 +497,22 @@ void Execute(Program& p, const u32* user_data, u32* flat_dst, bool copies,
                 i += 2 * dwords; // its pairs
             }
             break;
+        case Kind::Gather:
+            if (copies && !op.zeroed.load(std::memory_order_relaxed)) {
+                const size_t count = static_cast<size_t>(op.ops[2].value);
+                const u64 src = Address(a, s);
+                const u64 dst = Address(d, s);
+                const auto* offsets = p.gather_offsets.data() + op.table_index;
+                u32 value = 0;
+                for (size_t k = 0; k < count; ++k) {
+                    // Preserve load/store order, including when the two ranges alias.
+                    std::memcpy(&value, reinterpret_cast<const void*>(src + offsets[k][0]), 4);
+                    std::memcpy(reinterpret_cast<void*>(dst + offsets[k][1]), &value, 4);
+                }
+                s.r[op.ops[2].reg] = value;
+                i += 2 * count;
+            }
+            break;
         }
     }
 }
@@ -454,7 +520,7 @@ void Execute(Program& p, const u32* user_data, u32* flat_dst, bool copies,
 // BB_SRT_CHECK: the walk without block copies (every pair on its own, as before them) into a
 // copy of the flat buffer as it was before the walk; a fault there only skips the comparison.
 void CheckWalk(Program& p, PFN_SrtWalker walker, const u32* user_data, const u32* flat_dst,
-               std::vector<u32>& reference, u64 current_walk) {
+               std::vector<u32>& reference) {
     sigjmp_buf recover;
     sigjmp_buf* const saved = runtime_fault_recover;
     if (sigsetjmp(recover, 0)) {
@@ -463,7 +529,7 @@ void CheckWalk(Program& p, PFN_SrtWalker walker, const u32* user_data, const u32
     }
     runtime_fault_recover = &recover;
     volatile size_t current_op = 0;
-    Execute(p, user_data, reference.data(), false, current_op, current_walk);
+    Execute(p, user_data, reference.data(), false, current_op);
     runtime_fault_recover = saved;
     static std::atomic<u64> walks{0}, mismatches{0};
     const u64 walk = walks.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -486,10 +552,13 @@ void CheckWalk(Program& p, PFN_SrtWalker walker, const u32* user_data, const u32
 
 void CountWalk(const Program& p) {
     static std::atomic<u64> walks{0}, copies{0}, copy_dwords{0}, single_ops{0};
+    static std::atomic<u64> gathers{0}, gather_dwords{0};
     static std::atomic<s64> window_start{0};
     walks.fetch_add(1, std::memory_order_relaxed);
     copies.fetch_add(p.copies, std::memory_order_relaxed);
     copy_dwords.fetch_add(p.copy_dwords, std::memory_order_relaxed);
+    gathers.fetch_add(p.gathers, std::memory_order_relaxed);
+    gather_dwords.fetch_add(p.gather_dwords, std::memory_order_relaxed);
     single_ops.fetch_add(p.single_ops, std::memory_order_relaxed);
     thread_local u32 tick = 0;
     if ((++tick & 1023) != 0) {
@@ -508,9 +577,11 @@ void CountWalk(const Program& p) {
     }
     const double seconds = double(now - start) / 1000.0;
     const u64 n = std::max<u64>(walks.exchange(0), 1);
-    std::printf("SRT walks: %.0f/s; per walk %.1f single ops, %.1f block copies of %.1f dwords\n",
+    std::printf("SRT walks: %.0f/s; per walk %.1f single ops, %.1f block copies of %.1f dwords, "
+                "%.1f gathers of %.1f dwords\n",
                 double(n) / seconds, double(single_ops.exchange(0)) / double(n),
-                double(copies.exchange(0)) / double(n), double(copy_dwords.exchange(0)) / double(n));
+                double(copies.exchange(0)) / double(n), double(copy_dwords.exchange(0)) / double(n),
+                double(gathers.exchange(0)) / double(n), double(gather_dwords.exchange(0)) / double(n));
 }
 
 } // namespace
@@ -527,7 +598,8 @@ bool RunSrtWalkerInterpreted(PFN_SrtWalker walker, const u32* user_data, u32* fl
     if (settings.stats) {
         CountWalk(*program);
     }
-    const bool check = settings.check && settings.copies && program->copies && program->flat_bytes;
+    const bool check = settings.check && settings.copies && (program->copies || program->gathers) &&
+                       program->flat_bytes;
     std::vector<u32>* reference = nullptr;
     if (check) {
         thread_local std::vector<u32> buffer; // its guard only on this path
@@ -535,17 +607,18 @@ bool RunSrtWalkerInterpreted(PFN_SrtWalker walker, const u32* user_data, u32* fl
         reference = &buffer;
     }
     volatile size_t current_op = 0;
-    const u64 walk = g_walks.fetch_add(1, std::memory_order_relaxed);
     for (size_t attempt = 0; attempt <= program->ops.size(); ++attempt) {
         sigjmp_buf recover;
         sigjmp_buf* const saved = runtime_fault_recover;
         if (sigsetjmp(recover, 0)) {
             runtime_fault_recover = saved;
             Op& op = program->ops[current_op];
-            if (op.kind == Kind::Copy && !op.zeroed.exchange(true)) {
+            if (op.kind == Kind::Copy || op.kind == Kind::Gather) {
+                op.zeroed.store(true, std::memory_order_relaxed);
                 continue; // its pairs run one by one from now on
             }
-            if (op.kind != Kind::Mov || op.zero_until.load(std::memory_order_relaxed) > walk) {
+            if (op.kind != Kind::Mov || op.ops[0].type != Operand::Reg ||
+                op.ops[1].type != Operand::Mem) {
                 std::printf("SRT interpreter: walker %p faulted in op %zu (kind %u), giving up\n",
                             reinterpret_cast<void*>(walker), static_cast<size_t>(current_op),
                             unsigned(op.kind));
@@ -554,25 +627,28 @@ bool RunSrtWalkerInterpreted(PFN_SrtWalker walker, const u32* user_data, u32* fl
             // g2-arm64: the zero was for good once - U3's chase, 2026-11-09: a whole chain of 70
             // loads of one walker faulted at once (a table freed or not yet mapped), every later
             // walk of it fed the recompiler a null buffer, an assertion stopped the process.
-            op.zero_until.store(walk + ZeroWalks, std::memory_order_relaxed);
+            const u64 deadline = NowNs() + ZeroDurationNs;
+            u64 previous = op.zero_until.load(std::memory_order_relaxed);
+            while (previous < deadline && !op.zero_until.compare_exchange_weak(
+                       previous, deadline, std::memory_order_relaxed)) {}
             static std::atomic<u32> reports{0};
             if (reports.fetch_add(1) < 32) {
-                std::printf("SRT interpreter: walker %p load %zu faulted; it reads 0 for the next "
-                            "%llu walks\n",
-                            reinterpret_cast<void*>(walker), static_cast<size_t>(current_op),
-                            static_cast<unsigned long long>(ZeroWalks));
+                std::printf("SRT interpreter: walker %p load %zu faulted; it reads 0 for 20 ms\n",
+                            reinterpret_cast<void*>(walker), static_cast<size_t>(current_op));
             }
             continue;
         }
         runtime_fault_recover = &recover;
-        Execute(*program, user_data, flat_dst, settings.copies, current_op, walk);
+        Execute(*program, user_data, flat_dst, settings.copies, current_op);
         runtime_fault_recover = saved;
         if (check && attempt == 0) {
-            CheckWalk(*program, walker, user_data, flat_dst, *reference, walk);
+            CheckWalk(*program, walker, user_data, flat_dst, *reference);
         }
         return true;
     }
-    return true;
+    std::fprintf(stderr, "SRT interpreter: walker %p exceeded its fault retry budget\n",
+                 reinterpret_cast<void*>(walker));
+    std::abort();
 }
 
 } // namespace Shader

@@ -797,7 +797,7 @@ void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
 }
 
 void Rasterizer::NotePendingGuestRead(VAddr address, u64 size) {
-    if (!draw_pipe || !size) {
+    if (!draw_pipe || !size || !ScalarCopyAheadEnabled()) {
         return;
     }
     const VAddr end = address + size;
@@ -822,7 +822,7 @@ void Rasterizer::NotePendingGuestRead(VAddr address, u64 size) {
 }
 
 void Rasterizer::NoteGuestReads(const Shader::Info& stage, const PreparedDraw* prepared) {
-    if (!draw_pipe) {
+    if (!draw_pipe || !ScalarCopyAheadEnabled()) {
         return;
     }
     const PreparedStage* prepared_stage = nullptr;
@@ -917,11 +917,12 @@ struct StreamDedupe {
         u64 size;
     };
     std::array<Entry, 8192> table{};
+    std::array<Entry, 8192> flat_table{};
     bool epochs = false; ///< the ring keeps epochs
 
-    Entry& Slot(VAddr address, u64 size) {
+    Entry& Slot(VAddr address, u64 size, bool flat = false) {
         const u64 key = (address ^ (size << 40)) * 0x9E3779B97F4A7C15ull;
-        return table[key >> (64 - 13)];
+        return (flat ? flat_table : table)[key >> (64 - 13)];
     }
 };
 StreamDedupe g_stream_dedupe;
@@ -1096,13 +1097,31 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                           bool dedupe = true) {
         StreamDedupe::Entry* entry = nullptr;
         u64 hash = 0;
-        if (!source && dedupe && StreamDedupeEnabled() &&
-            (StreamDedupeMax() == 0 || size <= StreamDedupeMax()) &&
-            memory->IsHostMapped(address, size)) {
-            hash = XXH3_64bits(reinterpret_cast<const void*>(address), size);
-            entry = &g_stream_dedupe.Slot(address, size);
-            const bool reuse = entry->address == address && entry->size == size &&
-                               entry->hash == hash && entry->position >= constant_ring->EpochStart();
+        // Reading the mapped ring is useful on cached allocations. Keep the existing hash
+        // path as the default until the exact comparison has been measured on the phone.
+        static const bool exact = [] {
+            const char* env = std::getenv("BB_STREAM_DEDUPE_EXACT");
+            return env && env[0] == '1';
+        }();
+        const bool flat = source != nullptr;
+        const VAddr key = flat ? reinterpret_cast<VAddr>(&stage) ^ (u64(index) << 32)
+                               : address;
+        const auto* bytes = flat ? static_cast<const u8*>(source)
+                                 : reinterpret_cast<const u8*>(address);
+        const bool eligible = dedupe && StreamDedupeEnabled() &&
+                              (StreamDedupeMax() == 0 || size <= StreamDedupeMax());
+        const bool mapped = !flat && eligible && memory->IsHostMapped(address, size);
+
+        if (eligible && (mapped || (flat && exact))) {
+            entry = &g_stream_dedupe.Slot(key, size, flat);
+            const bool live = entry->address == key && entry->size == size &&
+                              entry->position >= constant_ring->EpochStart();
+            if (!exact) {
+                hash = XXH3_64bits(bytes, size);
+            }
+            const bool reuse = live && (exact
+                ? std::memcmp(constant_ring->Data(entry->offset), bytes, size) == 0
+                : entry->hash == hash);
             // bbport diagnosis: BB_DEDUPE_STATS=1: per size class (powers of two) the copies
             // hashed, the bytes hashed and the copies the hash spared; every 10 s.
             static const bool dedupe_stats = std::getenv("BB_DEDUPE_STATS") != nullptr;
@@ -1138,7 +1157,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                     static u64 checked = 0, differ = 0;
                     ++checked;
                     if (std::memcmp(constant_ring->Data(entry->offset),
-                                    reinterpret_cast<const void*>(address), size) != 0 &&
+                                    bytes, size) != 0 &&
                         differ++ < 16) {
                         std::printf("Stream dedupe check: copy of %#llx (%llu bytes) at ring "
                                     "offset %#llx differs from guest memory\n",
@@ -1163,11 +1182,14 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         u8* dst = constant_ring->Data(*offset);
         if (source) {
             std::memcpy(dst, source, size);
+            if (entry) {
+                *entry = {key, hash, constant_ring->LastAllocation(), *offset, size};
+            }
             g_stage_a_copies.ring_flat += size;
         } else {
             if (entry) {
                 std::memcpy(dst, reinterpret_cast<const void*>(address), size); // mapped
-                *entry = {address, hash, constant_ring->LastAllocation(), *offset, size};
+                *entry = {key, hash, constant_ring->LastAllocation(), *offset, size};
             } else {
                 memory->CopySparseMemory(address, dst, size);
             }
@@ -2638,7 +2660,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                ps && upscaler->Enabled() && JitterFullScreenPass(ps->pgm_hash)) {
         draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+    const bool force_pipeline_bind = UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
     // g2-arm64 experiment: BB_CLEAR_PS=<hash>: the render pass of that pixel shader's draws
     // clears its first color attachment instead of loading it.
@@ -3014,11 +3036,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool no_fragments = no_fragments_ps && draw_ps && u32(draw_ps->pgm_hash) == no_fragments_ps;
     const bool no_draw =
         replaced_draw || (no_draw_ps && draw_ps && u32(draw_ps->pgm_hash) == no_draw_ps);
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([=, recorder = &scheduler](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        recorder->BindGuestPipeline(cmdbuf, vk::PipelineBindPoint::eGraphics, handle,
+                                    force_pipeline_bind);
         if (no_fragments) {
             const vk::Rect2D empty{};
             cmdbuf.setScissorWithCount(1, &empty);
@@ -3170,7 +3193,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+    const bool force_pipeline_bind = UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
     scheduler.BeginRendering(state);
 
@@ -3189,11 +3212,12 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     ps ? ps->pgm_hash : 0, max_count, stride,
                                     count_address != 0, indirect.args);
     }
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([=, recorder = &scheduler](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        recorder->BindGuestPipeline(cmdbuf, vk::PipelineBindPoint::eGraphics, handle,
+                                    force_pipeline_bind);
         if (is_indexed) {
             if (counts) {
                 cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -3783,7 +3807,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         return env ? std::atoi(env) : 0;
     }();
     const void* checkpoint = NoteCheckpoint("dispatch", cs.pgm_hash, 0, dim_x, dim_y, dim_z, 0);
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([=, recorder = &scheduler](vk::CommandBuffer cmdbuf) {
         const vk::MemoryBarrier2 barrier = {
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
             .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
@@ -3800,7 +3824,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        recorder->BindGuestPipeline(cmdbuf, vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
         if (full_barrier >= 1) {
             cmdbuf.pipelineBarrier2(dependency);
@@ -3861,11 +3885,11 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     const void* checkpoint =
         NoteCheckpoint("indirect dispatch", pipeline->GetStage(Shader::SwStage::Compute).pgm_hash,
                        0, size, 0, 0, address + offset);
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([=, recorder = &scheduler](vk::CommandBuffer cmdbuf) {
         if (checkpoint) {
             cmdbuf.setCheckpointNV(checkpoint);
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        recorder->BindGuestPipeline(cmdbuf, vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatchIndirect(args, args_offset);
     });
     DebugState.IncDispatch();
@@ -4544,7 +4568,9 @@ void Rasterizer::ResetBindings(bool is_compute) {
     }
     bound_images.clear();
     bound_buffers.clear();
-    num_checkpoint_buffers = 0;
+    if (g_gpu_checkpoints) {
+        num_checkpoint_buffers = 0;
+    }
     needs_barrier = false;
 }
 
@@ -6295,7 +6321,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }
 }
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+bool Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
     UpdateViewportScissorState();
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
@@ -6303,10 +6329,15 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     UpdateColorBlendingState(pipeline);
 
     auto& dynamic_state = scheduler.GetDynamicState();
+    // This extension's enable command is not declared as dynamic by guest graphics pipelines.
+    // Preserve the original bind whenever the feedback-loop state is emitted.
+    const bool force_pipeline_bind = dynamic_state.dirty_state.feedback_loop_enabled &&
+                                     instance.IsAttachmentFeedbackLoopLayoutSupported();
     dynamic_state.CommitWith(instance.IsDepthBoundsSupported(),
                              instance.IsDynamicColorWriteMaskSupported(),
                              instance.IsAttachmentFeedbackLoopLayoutSupported(),
                              [&](auto&& command) { scheduler.Record(std::move(command)); });
+    return force_pipeline_bind;
 }
 
 void Rasterizer::UpdateViewportScissorState() const {

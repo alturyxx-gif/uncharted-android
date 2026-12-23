@@ -2,7 +2,7 @@
 
 The experimental Android backend uses the same AOT dispatcher and guest state as the PC prototype. It reuses the port's ARM64 veneer registry and AAPCS64 host-call stub, routes host-to-guest calls through AOT, and retains FEX's CPUID model for development. `BB_CPU=aot` skips FEX translation and cache generation. The default FEX execution path is still available. The AOT backend is strict and stops on missing code or incompatible unit bytes. The collection menu and initial gameplay of all three games have executed on the Galaxy S25 Ultra. Full gameplay compatibility remains under evaluation.
 
-Packages target CUSA02320 update 1.02 at 960x540 or 1280x720 internal resolution, with the Snapdragon 8 Elite/Oryon feature set and scalar x86 TSO lowering. The launcher checks the game, resolution, original linked image, patch and compiled library SHA-256, and the runtime checks the CPU features, ABI and every unit's live bytes. Imported packages are stored read-only in the development app's private storage. The Android loader and launcher are distributed without converted game binaries.
+Packages target CUSA02320 update 1.02 at 640x360, 960x540, 1280x720 or 1920x1080 internal resolution, with the Snapdragon 8 Elite/Oryon feature set and scalar x86 TSO lowering. The launcher checks the game, resolution, original linked image, patch and compiled library SHA-256, and the runtime checks the CPU features, ABI and every unit's live bytes. Imported packages are stored read-only in the development app's private storage. The Android loader and launcher are distributed without converted game binaries.
 
 ## Desktop preparation and compilation
 
@@ -13,14 +13,18 @@ Use the existing prepared `boot-linked.bin`, `content.bin` and a 1280x720 patch 
 ```bash
 BB_RECOMP=/path/to/bb-recomp \
 BB_ANDROID_LOADER=/path/to/android-build/libmain.so \
-NDK=/opt/android-sdk/ndk/30.0.16248370 JOBS=4 \
+NDK=/opt/android-sdk/ndk/30.0.16248370 JOBS=4 ALL_RESOLUTIONS=1 \
 bash android/scripts/aot/build_android_game.sh u1 \
   prepared-u1/boot-linked.bin prepared-u1/content.bin prepared-u1/u1-1280x720.bin \
   /path/to/Uncharted /path/to/Uncharted-UPDATE \
   headers-u1/eboot.elf headers-u1/sce_module out/compiled-u1
 ```
 
-Repeat with `u2` and `u3` and their own matching inputs. For 540p, generate a 960x540 patch using the same resolution recipe as the launcher (`make_preset` in `android/scripts/g2/recipe_from_preset.py`), use that patch and set `RESOLUTION=960x540` for the wrapper. Use separate output directories for each game and resolution. The wrapper sets `BB_AOT_DUMP_ONLY` and `BB_AOT_ANDROID_PATCHES`, so it skips GPU initialization and exits before guest execution. It reproduces Android's mouse-hook exclusion, U1 floating-point thunk, job-lock validation and default worker scheduling patches. The loader's pointer pools are data segments, zeroed in the compiler input and filled by the live runtime. This makes cross-process code hashes independent of host pointer values. The U1 physics thunk returns via a relative branch, and Android reserves the executable and its thunk arena together to preserve the compiled relative layout and keep the FEX persistent cache available.
+Repeat with `u2` and `u3` and their own matching inputs. Each game's default build creates `uN-universal-aot.zip`, which uses one ARM64 library for 360p, 540p and 720p. Pass `ALL_RESOLUTIONS=1` to additionally compile the native 1080p executable layout and publish `uN-all-resolutions-aot.zip` containing both libraries. The 1080p build retains the original movie allocation and texture setup code, whereas all lower resolutions share the existing movie fixes. Each layout is compiled once. Individual native and universal ZIPs are also importable. To retain the older constant-specialized build for comparison, use `BB_AOT_DYNAMIC_RESOLUTION=0 RESOLUTION=960x540` with a matching preset and separate output directory. FPS caps, sharpening, upscaling and frame generation are runtime settings and require no further compilation.
+
+The ten resolution-dependent immediate stores in each game's 1.02 initialization function are converted to fixed relative jumps into the existing thunk arena. The thunks preserve registers and flags, load the requested resolution from a read-only runtime data pool, execute the same stores and return to their original next instruction. The compiler input zeros the pool bytes as it does for ordinary host-pointer pools. The package verifies the thunk layout and stores the SHA-256 of the exact launcher-generated BBPATCH2 preset for every lower resolution. The Android loader selects the appropriate library for the current resolution, validates the exact patch checksum and continues to check every lifted unit's live machine code. Format-1 single-size packages remain supported. A format-3 all-size bundle publishes its active manifest only after both libraries pass checksum and ELF validation. Clearing a shared package clears it for all of its supported sizes.
+
+The wrapper sets `BB_AOT_DUMP_ONLY` and `BB_AOT_ANDROID_PATCHES`, so it skips GPU initialization and exits before guest execution. It reproduces Android's mouse-hook exclusion, U1 floating-point thunk, job-lock validation and default worker scheduling patches. The loader's pointer pools are data segments, zeroed in the compiler input and filled by the live runtime. This makes cross-process code hashes independent of host pointer values. The U1 physics thunk returns via a relative branch, and Android reserves the executable and its thunk arena together to preserve the compiled relative layout and keep the FEX persistent cache available.
 
 The compiler saves completed shards under `work/` and supports restart with `--resume`. Its progress lines are recorded in `compile.log` and printed as it runs. The wrapper verifies the unit ranges and the compiler-input and live-dump hashes, and, if `BB_ANDROID_LOADER` is provided, checks that the runtime exports the required AOT symbols. Only a passing build and matching verification report can publish the game-specific ZIP. The output ZIP is atomically replaced. It contains `manifest.json` and `libbbaot.so`; keep those locally and transfer them only to the user's test device.
 
@@ -36,7 +40,7 @@ APP_LABEL='Uncharted AOT Dev' VERSION_SUFFIX=-aot-dev \
 bash android/scripts/build_all.sh
 ```
 
-`APP_ID` keeps the development install and its saves separate from the existing application. The locally signed APK must contain `libmain.so`, `libbbgpu.so`, `libbbprepare.so` and the existing Android dependencies. It does not ship `libbbaot.so`. Install only the development package on an authorized test device. Prepare the original extracted base/update files through the launcher, select 960x540 or 1280x720, and import the three matching game-specific ZIPs in Native CPU. Import progress and cancellation are available; a failed import leaves the previously published package selected. The clear-library action removes only the chosen game's imported AOT cache. AOT selection takes effect at game start and at collection-menu transitions. An incompatible import or live image stops AOT startup with a diagnostic; select FEX for comparison or recompile the matching configuration.
+`APP_ID` keeps the development install and its saves separate from the existing application. The locally signed APK must contain `libmain.so`, `libbbgpu.so`, `libbbprepare.so` and the existing Android dependencies. It does not ship `libbbaot.so`. Install only the development package on an authorized test device. Prepare the original extracted base/update files through the launcher, select any supported size, and import the three matching game-specific universal or all-resolution ZIPs in Native CPU. Import progress and cancellation are available; a failed import leaves the previously published package selected. The clear-library action removes the chosen game's cache for the selected size, including shared packages covering that size. AOT selection takes effect at game start and at collection-menu transitions. An incompatible import or live image stops AOT startup with a diagnostic; select FEX for comparison or recompile the matching configuration.
 
 ## Automated checks without opening the game
 
@@ -170,3 +174,24 @@ Full symbol CSV and sampled instruction addresses are in `out/aot-phone-profile/
 - Full instruction, memory ordering, fault recovery and long-run behavior, including renderer page tracking under ARM64 AOT. Native-PC testing does not establish ARM64 compatibility.
 - Safe AOT/FEX fallback or separate missing-target collection. `aot-misses-<game>.log` records missing targets, and the compiler accepts them as extra entries for later builds. No live register-state transfer to FEX is attempted yet.
 - Standalone runtime without FEX, portable CPU builds, additional resolutions beyond 540p and 720p, and game versions, on-device compilation and production packaging. The PC-derived U1 donut artifact is still open.
+
+## Resolution-independent compilation validation
+
+The build wrapper automatically produces and compares independent Android-layout dumps. For a manual check with the CUSA02320 1.02 prepared files available, produce independent Android-layout dumps using the three below-1080p presets and `BB_AOT_DYNAMIC_RESOLUTION=1`. Run `make_aot_boot.py` against each dump and compare the resulting `boot.bin`, `.entries` and `.unsafe` files byte for byte. The new package's resolution thunk code must be identical for each size. The dimensions live in the runtime pool, which is deliberately zero in the compiler input. Run `verify_android_aot.py` using the same ARM64 library and compiler input against all three live dumps. The generated package is valid only with the corresponding Android runtime update; old APKs cannot interpret format 2 or format 3 manifests.
+
+The desktop native initializer differential can be performed without opening the game. Map the Android-layout image and thunk arena at their original relative offsets in a private executable mapping, call the resolution initializer at its image-relative entry, and compare the 0x98-byte configuration structure with the result of the original BBPATCH2-patched initializer for the same size. This isolates the ten stores from renderer and movie playback. The local helper `python3 android/scripts/aot/verify_resolution_initializers.py u1 prepared-u1/boot-linked.bin out/aot-universal/u1` performs this comparison using the per-resolution dump directories. Physical-device validation must still test each size through menu and gameplay, including original 1080p movie playback and game transitions.
+
+Initial desktop validation on 2026-12-22 confirmed identical compiler images, entry lists and ABI-unsafe ranges at 360p, 540p and 720p for U1, U2 and U3. The original and dynamic initializer outputs matched all 152 bytes in all nine cases. U1 compiler inputs at 30, 60 and 120 FPS also matched byte for byte. The AOT test suite passed 21 tests with the local QEMU executable configured. Full game rendering and sustained performance at each resolution require the physical-device runs.
+
+To execute the actual generated ARM64 initializer bodies under QEMU using the isolated Linux test dispatcher, retain the compiler's `.o` files and run:
+
+```bash
+ARM_SYSROOT=/path/to/aarch64-glibc-sysroot QEMU=/path/to/qemu-aarch64-static \
+  bash tests/aot/test_qemu_resolution_initializer.sh u1 \
+  prepared-u1/boot-linked.bin out/aot-universal/u1 \
+  out/aot-universal/u1/1280x720 out/aot-universal/u1/qemu
+```
+
+Use the native variant's object directory and pass `--resolution 1920x1080` for its initializer. The test checks generated ARM64 results against the original x86-64 initializer and verifies RDX and stack restoration. The small test dispatcher is intentionally limited to the initializer; production Android callbacks, threads and rendering are covered by separate runtime and phone testing.
+
+The full `ALL_RESOLUTIONS=1` wrapper was also rerun for U1 using 540p as the input preset after its initial 720p build. All 64 cached shards were reused for the universal variant, with zero shards recompiled. The generated ARM64 library SHA-256 was identical to the 720p build. The native 1080p variant also reused all 64 cached shards, and the assembled ZIP passed both variant verifications.

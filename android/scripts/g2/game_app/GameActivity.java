@@ -189,9 +189,9 @@ public class GameActivity extends SDLActivity {
                 File patch = null;
                 for (int i = 1; i + 1 < bootArgs.size(); ++i)
                     if ("--patches".equals(bootArgs.get(i))) patch = new File(bootArgs.get(i + 1));
-                File library;
+                AotLibrary.Resolved resolved;
                 try {
-                    library = AotLibrary.resolve(this, game,
+                    resolved = AotLibrary.resolve(this, game,
                         getSharedPreferences("launcher", MODE_PRIVATE).getString("resolution", "1280x720"),
                         new File(bootArgs.get(0)), patch);
                 } catch (Exception e) {
@@ -203,13 +203,26 @@ public class GameActivity extends SDLActivity {
                     return;
                 }
                 Os.setenv("BB_CPU", "aot", true);
-                Os.setenv("BB_AOT_LIB", library.getAbsolutePath(), true);
+                Os.setenv("BB_AOT_LIB", resolved.library.getAbsolutePath(), true);
+                Os.setenv("BB_AOT_DYNAMIC_RESOLUTION", resolved.dynamicResolution ? "1" : "0", true);
                 Os.setenv("BB_AOT_MISS_LOG", d + "/aot-misses-" + game + ".log", true);
                 Os.setenv("BB_AOT_EDGE_PROFILE", d + "/aot-edges-" + game + ".log", true);
             } else if (getSharedPreferences("launcher", MODE_PRIVATE).contains("native_cpu")) {
                 Os.unsetenv("BB_CPU");
                 Os.unsetenv("BB_AOT_LIB");
+                Os.unsetenv("BB_AOT_DYNAMIC_RESOLUTION");
             }
+            // An instrumented renderer writes cumulative LLVM counters every 30 seconds.
+            // Give each game process its own writable file, independent of the telemetry mode.
+            if (Os.getenv("LLVM_PROFILE_FILE") == null) {
+                File pgo = new File(d, "profiles");
+                pgo.mkdirs();
+                File raw = new File(pgo, "renderer-" + game + "-" +
+                    System.currentTimeMillis() + "-" + android.os.Process.myPid() + ".profraw");
+                Os.setenv("LLVM_PROFILE_FILE", raw.getAbsolutePath(), true);
+            }
+            if (Os.getenv("BB_LSFG_DLL") == null)
+                Os.setenv("BB_LSFG_DLL", new File(getFilesDir(), "Lossless.dll").getAbsolutePath(), true);
             setupProfiler(d, game);
         } catch (Exception e) {
             throw new RuntimeException(e);

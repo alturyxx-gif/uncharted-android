@@ -1581,12 +1581,18 @@ static int patch_skipped(uint64_t offset) {
 /* BBPATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
+/* Dynamic-resolution packages use the same BBPATCH2 bytes as FEX. Only the ten
+ * verified leaf-initializer stores are moved to fixed code with run-time data. */
+static void install_resolution_store(uint64_t offset, uint32_t value);
 static void apply_patches(const char *path, Segment *segments, uint64_t ns, const Reloc *relocs, uint64_t nr) {
     FILE *f=fopen(path,"rb");
     char magic[8];
     if (!f || fread(magic,1,8,f)!=8 || memcmp(magic,"BBPATCH2",8)) fail("invalid patch file");
     uint64_t base=read64(f), count=read64(f), bytes=0, rebased=0, skipped=0;
     unsigned char data[4096];
+    const char *dynamic=getenv("BB_AOT_DYNAMIC_RESOLUTION");
+    const int dynamic_resolution=dynamic && !strcmp(dynamic,"1");
+    unsigned dynamic_count=0;
     for (uint64_t i=0;i<count;++i) {
         uint64_t offset=read64(f), length=read64(f);
         if (!length || length>sizeof(data) || !mapped(segments,ns,offset,length) || fread(data,1,length,f)!=length)
@@ -1601,6 +1607,18 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
             if (value<base || !mapped(segments,ns,value-base,1)) fail("patch writes a pointer outside the image");
             slots[nslots++]=target;
         }
+        if (dynamic_resolution && length==4 && offset>=3 && !nslots &&
+            mapped(segments,ns,offset-3,7) && image[offset-3]==0xc7 && image[offset-2]==0x40) {
+            uint32_t old, value;
+            memcpy(&old,image+offset,4);
+            memcpy(&value,data,4);
+            if (old==1920 || old==1080 || old==240 || old==270) {
+                install_resolution_store(offset,value);
+                ++dynamic_count;
+                bytes+=length;
+                continue;
+            }
+        }
         memcpy(image+offset,data,length);
         for (size_t s=0;s<nslots;++s) {
             uint64_t value;
@@ -1610,6 +1628,10 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
         }
         rebased+=nslots;
         bytes+=length;
+    }
+    if (dynamic_resolution) {
+        if (dynamic_count!=10) fail("unexpected dynamic resolution store count");
+        printf("AOT resolution: %u stores read runtime dimensions\n",dynamic_count);
     }
     if (fgetc(f)!=EOF) fail("trailing data in patch file");
     fclose(f);
@@ -1951,6 +1973,28 @@ static uint64_t *imm_pool_slot(uint64_t value) {
     }
     imm_pool[imm_pool_used] = value;
     return &imm_pool[imm_pool_used++];
+}
+/* The three 1.02 resolution initializers are leaf functions with no stack locals.
+ * Preserve RDX and flags while reading the dimension from the existing data pool.
+ * Each thunk has an explicit entry and direct return for static discovery. */
+static void resolution_rel32(unsigned char *at, const void *target) {
+    const int64_t delta=(int64_t)((uintptr_t)target-(uintptr_t)(at+4));
+    if (delta!=(int64_t)(int32_t)delta) fail("resolution thunk outside rel32 range");
+    const int32_t disp=(int32_t)delta;
+    memcpy(at,&disp,4);
+}
+static void install_resolution_store(uint64_t offset, uint32_t value) {
+    unsigned char *site=image+offset-3;
+    unsigned char *thunk=near_image_memory(4096);
+    uint64_t *slot=imm_pool_slot(value);
+    if (!thunk || !slot) fail("cannot allocate resolution thunk");
+    unsigned char code[]={0x52,0x8b,0x15,0,0,0,0,0x89,0x50,site[2],0x5a,0xe9,0,0,0,0};
+    memcpy(thunk,code,sizeof(code));
+    resolution_rel32(thunk+3,slot);
+    resolution_rel32(thunk+12,site+7);
+    site[0]=0xe9;
+    resolution_rel32(site+1,thunk);
+    site[5]=site[6]=0x90;
 }
 static void emit_mov_imm64(unsigned char *t, size_t *k, unsigned reg, uint64_t value) {
     unsigned char *at = t + *k;
@@ -3180,6 +3224,14 @@ int main(int argc, char **argv) {
         }
 #endif
     setvbuf(stdout, NULL, _IONBF, 0);
+#if defined(__ANDROID__) && defined(M_DECAY_TIME)
+    /* Android's allocator hands freed memory back to the system at once by default; the draw
+     * preparation's per-submission allocations then fault the same pages in again each frame
+     * (madvise on the GPU command thread). With a decay time it keeps them a while.
+     * BB_MALLOC_DECAY=0 leaves the default. */
+    const char *decay = getenv("BB_MALLOC_DECAY");
+    if (!decay || strcmp(decay, "0")) mallopt(M_DECAY_TIME, 1);
+#endif
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */

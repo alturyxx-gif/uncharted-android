@@ -17,10 +17,10 @@ enum MarkersPalette : int {
 #define EMULATOR_TRACE
 #define RENDERER_TRACE
 #define HLE_TRACE
-#define TRACE_HINT(str) ((void)(str))
-#define TRACE_WARN(msg) ((void)(msg))
-#define TRACE_ERROR(msg) ((void)(msg))
-#define TRACE_CRIT(msg) ((void)(msg))
+#define TRACE_HINT(str) ((void)sizeof(str))
+#define TRACE_WARN(msg) ((void)sizeof(msg))
+#define TRACE_ERROR(msg) ((void)sizeof(msg))
+#define TRACE_CRIT(msg) ((void)sizeof(msg))
 #define GPU_SCOPE_LOCATION(name, color) tracy::SourceLocationData{name, TracyFunction, TracyFile, (uint32_t)TracyLine, color};
 #define MUTEX_LOCATION(name) tracy::SourceLocationData{nullptr, name, TracyFile, (uint32_t)TracyLine, 0};
 #define FRAME_END

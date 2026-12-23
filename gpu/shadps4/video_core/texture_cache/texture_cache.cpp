@@ -20,6 +20,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_vram.h"
 #include <vk_mem_alloc.h>
@@ -1242,20 +1243,20 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     // per-thread table answers repeats. An entry is trusted only within the GC tick it was last
     // looked up in the map (which touched its LRU entry), so the GC, which frees only samplers
     // unused for several ticks, cannot have freed it.
-    struct MemoEntry {
-        AmdGpu::Sampler sampler;
-        Sampler::Border border;
-        u32 bias_bits;
-        bool is_depth;
-        const TextureCache* owner;
-        u64 tick;
-        vk::Sampler handle;
-    };
-    static thread_local std::array<MemoEntry, 256> memo{};
     const u32 bias_bits = std::bit_cast<u32>(extra_lod_bias);
     const bool use_memo = !BbToggle::Disabled(BbToggle::SamplerMemo);
-    MemoEntry* slot = nullptr;
+    SamplerMemoEntry* slot = nullptr;
     if (use_memo) {
+        auto& memo = [&]() -> std::array<SamplerMemoEntry, 256>& {
+#ifdef __ANDROID__
+            // Do not enter the TLS initialization guard at all on stage B.
+            if (Vulkan::DrawPipe::OnStageB()) {
+                return draw_sampler_memo;
+            }
+#endif
+            static thread_local std::array<SamplerMemoEntry, 256> thread_memo{};
+            return thread_memo;
+        }();
         u64 words[2];
         static_assert(sizeof(AmdGpu::Sampler) >= sizeof(words));
         std::memcpy(words, &sampler, sizeof(words));

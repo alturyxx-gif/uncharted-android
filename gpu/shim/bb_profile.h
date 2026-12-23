@@ -37,6 +37,12 @@
     X(pipe_busy_ns) \
     X(pipe_drain_ns) \
     X(pipeline_compiles) \
+    X(graphics_pipeline_binds) \
+    X(graphics_pipeline_rebind_candidates) \
+    X(graphics_pipeline_binds_skipped) \
+    X(compute_pipeline_binds) \
+    X(compute_pipeline_rebind_candidates) \
+    X(compute_pipeline_binds_skipped) \
     X(pipeline_ns) \
     X(pipeline_save_ok) \
     X(pipeline_save_failed) \

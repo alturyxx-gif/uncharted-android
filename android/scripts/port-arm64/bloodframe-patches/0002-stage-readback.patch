@@ -1,0 +1,221 @@
+diff --git a/framegen/src/core/device.cpp b/framegen/src/core/device.cpp
+index 40dc2c5..4b8531b 100644
+--- a/framegen/src/core/device.cpp
++++ b/framegen/src/core/device.cpp
+@@ -1,4 +1,6 @@
+ #include <volk.h>
++#include <cstdlib>
++#include <string_view>
+ #include <vulkan/vulkan_core.h>
+ 
+ #include "core/capabilities.hpp"
+@@ -417,6 +419,22 @@ Device::Device(const Instance& instance, const LSFG::DeviceIdentity& requestedId
+     this->diagnostics.ahbTransferOutput = transferOutput;
+     this->diagnostics.ahbTransportMode = LSFG::selectAhbTransportMode(
+         sampledInput, transferInput, storageOutput, transferOutput);
++    // Uncharted's Adreno 830/Turnip regression: direct sampling of shared
++    // AHB input produced unstable mipmaps even with identical source frames.
++    // Copying into a device-local image fixed every static sample and gameplay.
++    // Diagnostic runs may still compare direct sampling and explicit copy.
++    const std::string_view gpuName{properties.deviceName};
++    const bool affected = this->diagnostics.driverId == VK_DRIVER_ID_MESA_TURNIP &&
++                          gpuName.find("Adreno") != std::string_view::npos &&
++                          gpuName.find("830") != std::string_view::npos;
++    const bool diagnostic = std::getenv("BB_LSFG_DXBC_DIAGNOSTIC") != nullptr;
++    const char* options = std::getenv("BB_LSFG_DXBC_OPTIONS");
++    const bool forceCopy = options && (std::strtoul(options,nullptr,10)&1024);
++    if ((affected && !diagnostic) || forceCopy) {
++        this->diagnostics.ahbTransportMode =
++            LSFG::selectAhbTransportMode(false, transferInput, storageOutput, transferOutput);
++        std::cout << "lsfg-vk: input-copy workaround for " << gpuName << "\n";
++    }
+     this->diagnostics.supportDecision.ahbMode =
+         this->diagnostics.ahbTransportMode;
+     if (this->diagnostics.ahbTransportMode == LSFG::AhbTransportMode::Unsupported) {
+diff --git a/framegen/src/core/image.cpp b/framegen/src/core/image.cpp
+index 1c33697..74615af 100644
+--- a/framegen/src/core/image.cpp
++++ b/framegen/src/core/image.cpp
+@@ -1,4 +1,5 @@
+ #include <volk.h>
++#include <cstdlib>
+ #include <vulkan/vulkan_core.h>
+ 
+ #include "core/image.hpp"
+@@ -88,6 +89,10 @@ using namespace LSFG::Core;
+ Image::Image(const Core::Device& device, VkExtent2D extent, VkFormat format,
+         VkImageUsageFlags usage, VkImageAspectFlags aspectFlags)
+         : extent(extent), format(format), aspectFlags(aspectFlags) {
++#ifdef __ANDROID__
++    if (std::getenv("BB_LSFG_TRACE_STAGES"))
++        usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++#endif
+     const VkImageCreateInfo desc{
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+diff --git a/framegen/v3.1p_src/context.cpp b/framegen/v3.1p_src/context.cpp
+index 223b13f..c2dc384 100644
+--- a/framegen/v3.1p_src/context.cpp
++++ b/framegen/v3.1p_src/context.cpp
+@@ -17,6 +17,8 @@
+ #include <iostream>
+ #include <stdexcept>
+ #include <utility>
++#include <cstdio>
++#include <string>
+ 
+ using namespace LSFG;
+ using namespace LSFG_3_1P;
+@@ -760,6 +762,142 @@ LSFG::AndroidFrameSyncFds Context::present(Vulkan& vk,
+     return exportedSync;
+ }
+ 
++#ifdef __ANDROID__
++namespace {
++// Read completed, internally owned stage outputs. This is enabled only for the
++// static diagnostic, after the normal generation fence. No external AHB image
++// is touched, and each image is restored to its original layout.
++struct StageReadback {
++    std::string name;
++    const Core::Image* image;
++    size_t offset, bytes;
++};
++
++void traceStageOutputs(Vulkan& vk, uint64_t frame,
++                       const Core::Image& input0, const Core::Image& input1,
++                       const Shaders::Mipmaps& mipmaps,
++                       const std::array<Shaders::Alpha,7>& alpha,
++                       const Shaders::Beta& beta,
++                       const std::array<Shaders::Gamma,7>& gamma,
++                       const std::array<Shaders::Delta,3>& delta) {
++    if (!std::getenv("BB_LSFG_TRACE_STAGES")) return;
++    std::vector<StageReadback> stages;
++    size_t total=0;
++    const auto add=[&](std::string name, const Core::Image& image) {
++        if (image.isExternalShared() || image.getLayout()==VK_IMAGE_LAYOUT_UNDEFINED) return;
++        size_t pixel_bytes=0;
++        switch(image.getFormat()) {
++        case VK_FORMAT_R8_UNORM: pixel_bytes=1; break;
++        case VK_FORMAT_R8G8B8A8_UNORM: pixel_bytes=4; break;
++        case VK_FORMAT_R16G16B16A16_SFLOAT: pixel_bytes=8; break;
++        default: return;
++        }
++        auto extent=image.getExtent();
++        size_t bytes=size_t(extent.width)*extent.height*pixel_bytes;
++        if(!bytes) return;
++        total=(total+7)&~size_t(7);
++        stages.push_back({std::move(name),&image,total,bytes});
++        total+=bytes;
++    };
++    add("input0",input0);
++    add("input1",input1);
++    for(size_t i=0;i<7;++i) {
++        add("mip"+std::to_string(i),mipmaps.getOutImages().at(i));
++        for(size_t j=0;j<2;++j)
++            add("alpha"+std::to_string(i)+"."+std::to_string(j),
++                alpha.at(i).getOutImages().at(frame%3).at(j));
++        add("gamma"+std::to_string(i),gamma.at(i).getOutImage());
++    }
++    for(size_t i=0;i<6;++i) add("beta"+std::to_string(i),beta.getOutImages().at(i));
++    for(size_t i=0;i<3;++i) {
++        add("delta"+std::to_string(i)+".0",delta.at(i).getOutImage1());
++        add("delta"+std::to_string(i)+".1",delta.at(i).getOutImage2());
++    }
++    if(stages.empty()) return;
++    const VkDevice device=vk.device.handle();
++    struct Readback {
++        VkDevice device;
++        VkBuffer buffer{};
++        VkDeviceMemory memory{};
++        ~Readback() {
++            if(buffer) vkDestroyBuffer(device,buffer,nullptr);
++            if(memory) vkFreeMemory(device,memory,nullptr);
++        }
++    } storage{device};
++    const VkBufferCreateInfo desc{.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++        .size=total,.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++        .sharingMode=VK_SHARING_MODE_EXCLUSIVE};
++    if(vkCreateBuffer(device,&desc,nullptr,&storage.buffer)!=VK_SUCCESS)
++        throw std::runtime_error("trace buffer allocation failed");
++    VkMemoryRequirements req{};
++    vkGetBufferMemoryRequirements(device,storage.buffer,&req);
++    VkPhysicalDeviceMemoryProperties props{};
++    vkGetPhysicalDeviceMemoryProperties(vk.device.getPhysicalDevice(),&props);
++    uint32_t type=UINT32_MAX;
++    constexpr auto required=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    for(uint32_t i=0;i<props.memoryTypeCount;++i)
++        if((req.memoryTypeBits&(1u<<i)) && (props.memoryTypes[i].propertyFlags&required)==required) {
++            type=i; break;
++        }
++    if(type==UINT32_MAX) throw std::runtime_error("trace coherent memory unavailable");
++    const VkMemoryAllocateInfo alloc{.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .allocationSize=req.size,.memoryTypeIndex=type};
++    if(vkAllocateMemory(device,&alloc,nullptr,&storage.memory)!=VK_SUCCESS ||
++       vkBindBufferMemory(device,storage.buffer,storage.memory,0)!=VK_SUCCESS)
++        throw std::runtime_error("trace memory allocation failed");
++    Core::CommandBuffer command(vk.device,vk.commandPool);
++    command.begin();
++    for(const auto& stage:stages) {
++        const auto& image=*stage.image;
++        const auto extent=image.getExtent();
++        VkImageMemoryBarrier barrier{.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,
++            .oldLayout=image.getLayout(),.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
++            .image=image.handle(),.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
++        vkCmdPipelineBarrier(command.handle(),VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
++        const VkBufferImageCopy region{.bufferOffset=stage.offset,
++            .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
++            .imageExtent={extent.width,extent.height,1}};
++        vkCmdCopyImageToBuffer(command.handle(),image.handle(),VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               storage.buffer,1,&region);
++        barrier.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
++        barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
++        barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        barrier.newLayout=image.getLayout();
++        vkCmdPipelineBarrier(command.handle(),VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&barrier);
++    }
++    const VkMemoryBarrier host{.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};
++    vkCmdPipelineBarrier(command.handle(),VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
++    command.end();
++    Core::Fence fence(vk.device);
++    command.submit(vk.device.getComputeQueue(),fence);
++    if(!fence.wait(vk.device,2000000000ULL)) {
++        // Do not release buffers still referenced by pending work.
++        vkDeviceWaitIdle(device);
++        throw std::runtime_error("stage readback timeout");
++    }
++    void* mapped=nullptr;
++    if(vkMapMemory(device,storage.memory,0,total,0,&mapped)!=VK_SUCCESS)
++        throw std::runtime_error("stage readback map failed");
++    const auto* data=static_cast<const uint8_t*>(mapped);
++    std::printf("LSFG stages frame=%llu",static_cast<unsigned long long>(frame));
++    for(const auto& stage:stages) {
++        uint64_t hash=14695981039346656037ULL;
++        for(size_t i=0;i<stage.bytes;++i) hash=(hash^data[stage.offset+i])*1099511628211ULL;
++        std::printf(" %s=%016llx",stage.name.c_str(),static_cast<unsigned long long>(hash));
++    }
++    std::printf("\n");
++    std::fflush(stdout);
++    vkUnmapMemory(device,storage.memory);
++}
++}
++#endif
++
+ bool Context::waitForLastPresent(Vulkan& vk, uint64_t timeoutNs) {
+     if (this->frameIdx == 0)
+         return true;
+@@ -793,6 +931,9 @@ bool Context::waitForLastPresent(Vulkan& vk, uint64_t timeoutNs) {
+     }
+ #ifdef __ANDROID__
+     this->recordAdaptiveFlowGpuTiming(vk, renderData);
++    if(renderData.generationCount && this->adaptiveFlowScales_.empty())
++        traceStageOutputs(vk,this->frameIdx-1,this->inImg_0,this->inImg_1,
++                          this->mipmaps,this->alpha,this->beta,this->gamma,this->delta);
+ #endif
+     renderData.shouldWait = false;
+     return true;

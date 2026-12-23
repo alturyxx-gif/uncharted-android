@@ -246,7 +246,7 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
     });
     const auto pipeline = ResamplePipeline(format, stencil);
     const auto layout = *resample_layout;
-    scheduler.Record([=](vk::CommandBuffer cmd) {
+    scheduler.Record([=, recorder = &scheduler](vk::CommandBuffer cmd) {
         const vk::RenderingAttachmentInfo attachment{
             .imageView = target_view,
             .imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
@@ -278,7 +278,7 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0,
                                  vk::ArrayProxy<const vk::WriteDescriptorSet>(
                                      stencil ? 2u : 1u, writes.data()));
-        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        recorder->BindHostPipeline(cmd, vk::PipelineBindPoint::eGraphics, pipeline);
         cmd.setViewportWithCount(vk::Viewport{0.f, 0.f, float(dst_size.width),
                                               float(dst_size.height), 0.f, 1.f});
         cmd.setScissorWithCount(vk::Rect2D{{0, 0}, dst_size});

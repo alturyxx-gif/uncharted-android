@@ -5,6 +5,7 @@
 
 #include "bbport_copy.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -229,6 +230,15 @@ private:
     std::unique_ptr<MemoryTracker> memory_tracker;
 
     StreamBuffer stream_buffer;
+    struct StreamReuseEntry {
+        VAddr address;
+        u32 size;
+        u64 tick;
+        u64 offset;
+    };
+#ifdef __ANDROID__
+    std::array<StreamReuseEntry, 4096> draw_stream_reuse{};
+#endif
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
     /// bbport: pages the guest writes while they hold recent GPU data (InvalidateMemory): the

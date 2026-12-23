@@ -236,9 +236,14 @@ u32 BbDisplayRefreshHz() {
 
 #if defined(BB_PGO_GENERATE) && defined(BB_PGO_CLANG)
 extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_set_filename(const char*);
 // Instrumented clang build (perf7, BB_PGO=generate): the counters only grow, so each write replaces the file
 // (LLVM_PROFILE_FILE, a fixed name) with the totals so far; the game often ends without the exit-time write.
 static void StartProfileWriter() {
+    if (const char* path = std::getenv("LLVM_PROFILE_FILE")) {
+        __llvm_profile_set_filename(path);
+        std::printf("PGO: writing to %s\n", path);
+    }
     std::thread([] {
         Common::SetCurrentThreadName("bb:pgo");
         for (;;) {

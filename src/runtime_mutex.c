@@ -26,12 +26,17 @@ enum Counter { Locks, Unlocks, Waits, Wakeups, Switches, NumCounters };
 typedef struct { _Alignas(64) size_t count[NumCounters]; } Stats;
 static Stats stats[256];
 static Stats *thread_stats(void) {
+    static int enabled = -1;
+    int on = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+    if (on < 0) {
+        on = getenv("BB_FRAME_STATS") != NULL;
+        __atomic_store_n(&enabled, on, __ATOMIC_RELAXED);
+    }
+    if (!on) return NULL;
     static unsigned next;
     static _Thread_local Stats *slot;
-    static _Thread_local int initialized;
-    if (!initialized) {
-        if (getenv("BB_FRAME_STATS")) slot = &stats[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 256];
-        initialized = 1;
+    if (!slot) {
+        slot = &stats[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 256];
     }
     return slot;
 }
@@ -580,7 +585,7 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
 typedef struct {
     pthread_cond_t native; /* BB_GUEST_LOCK=pthread */
     uint32_t seq;          /* own: bumped by each signal and broadcast (the futex word) */
-    uint32_t waiters;      /* own: threads waiting (a signal makes a system call only then) */
+    uint32_t waiters;      /* threads waiting (a signal makes a system call only then) */
 } GuestCond;
 /* A wait on the own condition variable: the sequence is read before the mutex is released, so a
  * signal between the release and the futex wait changes it and the wait returns at once. Spurious
@@ -612,11 +617,40 @@ static int own_cond_wake(GuestCond *c, int all) {
     (void)c; (void)all; return EINVAL;
 #endif
 }
+/* bionic's pthread_cond_signal and broadcast make a futex system call even with nobody waiting
+ * (U3 museum: about 1.5% of the CPU samples from broadcasts alone). Host waits are counted, so
+ * that call is left out when there is no waiter. The count is raised while the mutex is held: a
+ * signaller that changed the condition under the mutex sees it. BB_COND_SKIP=0 turns it off. */
+static int cond_skip(void) {
+    static int on = -1;
+    if (on < 0) { const char *env = getenv("BB_COND_SKIP"); on = !env || strcmp(env, "0"); }
+    return on;
+}
 static int gc_wait(GuestCond *c, GuestMutex *m) {
-    return own_locks() ? own_cond_wait(c, m, NULL) : pthread_cond_wait(&c->native, &m->native);
+    if (own_locks()) return own_cond_wait(c, m, NULL);
+    __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
+    const int r = pthread_cond_wait(&c->native, &m->native);
+    __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_RELEASE); /* the last access to c */
+    return r;
 }
 static int gc_timedwait(GuestCond *c, GuestMutex *m, const struct timespec *abs_realtime) {
-    return own_locks() ? own_cond_wait(c, m, abs_realtime) : pthread_cond_timedwait(&c->native, &m->native, abs_realtime);
+    if (own_locks()) return own_cond_wait(c, m, abs_realtime);
+    __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
+    const int r = pthread_cond_timedwait(&c->native, &m->native, abs_realtime);
+    __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_RELEASE);
+    return r;
+}
+static int gc_wake(GuestCond *c, int all) {
+    if (own_locks()) return own_cond_wake(c, all);
+    static uint64_t calls, skipped;
+    const int skip = cond_skip() && !__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST);
+    if (skip) __atomic_fetch_add(&skipped, 1, __ATOMIC_RELAXED);
+    const uint64_t n = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+    if (!(n & 0x3ffff))
+        printf("Runtime: condition wakes %llu, %llu with nobody waiting (no system call)\n",
+               (unsigned long long)n, (unsigned long long)__atomic_load_n(&skipped, __ATOMIC_RELAXED));
+    if (skip) return 0;
+    return all ? pthread_cond_broadcast(&c->native) : pthread_cond_signal(&c->native);
 }
 
 static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
@@ -646,7 +680,12 @@ static ABI int32_t cond_destroy(GuestCond **cond) {
     if ((uintptr_t)*cond < 2) return 0;
     int e = own_locks() ? (__atomic_load_n(&(*cond)->waiters, __ATOMIC_RELAXED) ? EBUSY : 0) : 0;
     if (!e) e = pthread_cond_destroy(&(*cond)->native);
-    if (!e) { free(*cond); *cond = NULL; }
+    if (!e) {
+        /* A woken waiter may still be on its way out of gc_wait (POSIX allows the destroy then):
+         * the structure is left allocated rather than freed under it. */
+        if (!__atomic_load_n(&(*cond)->waiters, __ATOMIC_ACQUIRE)) free(*cond);
+        *cond = NULL;
+    }
     return orbis_error(e);
 }
 static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
@@ -724,12 +763,12 @@ static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t
 static ABI int32_t cond_signal(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(own_locks() ? own_cond_wake(*cond, 0) : pthread_cond_signal(&(*cond)->native));
+    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(gc_wake(*cond, 0));
 }
 static ABI int32_t cond_broadcast(GuestCond **cond) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
-    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(own_locks() ? own_cond_wake(*cond, 1) : pthread_cond_broadcast(&(*cond)->native));
+    count_event(Wakeups); BBP_ADD(cond_wakeups, 1); return orbis_error(gc_wake(*cond, 1));
 }
 /* PS4 struct timespec is {int64 sec, int64 nsec}, identical to Linux x86-64. */
 typedef struct { int64_t sec, nsec; } GuestTimespec;

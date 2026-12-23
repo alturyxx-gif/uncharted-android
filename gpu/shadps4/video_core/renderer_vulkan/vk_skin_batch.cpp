@@ -997,7 +997,7 @@ void Rasterizer::FlushSkinBatch(u32 reason, u64 cause) {
                 }
             }
         }
-        scheduler.Record([pipeline = *pipes[k].pipeline, layout = *pipes[k].layout, push,
+        scheduler.Record([recorder = &scheduler, pipeline = *pipes[k].pipeline, layout = *pipes[k].layout, push,
                           gpu_flip](vk::CommandBuffer cmdbuf) {
             if (push.report && SkinPushChecksum(push) != push.check) {
                 NoteRecordedPushChanged(push); // g2-arm64 (BB_SKIN_GUARD): the chunk's copy
@@ -1005,7 +1005,7 @@ void Rasterizer::FlushSkinBatch(u32 reason, u64 cause) {
             }
             SkinPush pushed = push;
             pushed.check ^= gpu_flip; // BB_SKIN_PUSH_TEST only
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+            recorder->BindHostPipeline(cmdbuf, vk::PipelineBindPoint::eCompute, pipeline);
             cmdbuf.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pushed),
                                  &pushed);
             cmdbuf.dispatch(push.num_groups, 1, 1);

@@ -104,7 +104,7 @@ FrameGenerator::FrameGenerator(const Instance& instance_, Scheduler& scheduler_)
         settings.frame_gen_problem = "DLSS Frame Generation needs a GeForce RTX 40 or newer";
         settings.frame_gen = BbSettings::FrameGenFsr3;
     }
-    if (settings.frame_gen != BbSettings::FrameGenOff) {
+    if (Wanted()) {
         const int max = settings.frame_gen == BbSettings::FrameGenDlss ? dlss_max + 1 : 2;
         std::printf("Frame generation: %s, %dx\n",
                     settings.frame_gen == BbSettings::FrameGenDlss ? "DLSS" : "FSR 3.1",
@@ -120,7 +120,8 @@ FrameGenerator::~FrameGenerator() {
 }
 
 bool FrameGenerator::Wanted() const {
-    return BbSettings::Get().frame_gen != BbSettings::FrameGenOff;
+    const int provider = BbSettings::Get().frame_gen;
+    return provider == BbSettings::FrameGenFsr3 || provider == BbSettings::FrameGenDlss;
 }
 
 void FrameGenerator::CreatePipeline() {

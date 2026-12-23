@@ -566,7 +566,13 @@ public:
     /// Determines if a format is supported for a set of feature flags.
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
 
+#ifdef __ANDROID__
+    bool LsfgExternalMemory() const { return lsfg_external_memory; }
+#endif
 private:
+#ifdef __ANDROID__
+    bool lsfg_external_memory{};
+#endif
     Instance(const Frontend::WindowSystemInfo&, s32, bool, bool);
     /// Creates the logical device opportunistically enabling extensions
     bool CreateDevice();

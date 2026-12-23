@@ -37,6 +37,8 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent,
             unsigned quarter_turns = 0);
 /// Every presented frame (FPS readout; BB_FPS_LOG=1 prints the rate every 5 seconds).
 void NotePresent();
+/// Counts real and successful generated presentation submissions separately.
+void NoteFrameBatch(unsigned generated, bool presented);
 
 /// Any thread: queues the notice of an earned trophy (grade 1 platinum .. 4 bronze, `png` the
 /// trophy's icon file or empty). Notices are shown at the top of the screen one after the other.

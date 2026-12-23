@@ -16,10 +16,50 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
+def verify_dynamic_resolution_input(path, recipe, original=None):
+    """Check that every resolution field was lifted from a runtime-data thunk.
+
+    A format-1 constant-specialized library must never be labeled universal.
+    The normal verification report separately binds the compiled library to this input.
+    """
+    from make_aot_boot import parse_boot
+    raw = path.read_bytes()
+    boot = parse_boot(raw)
+    image = memoryview(raw)[boot['image_at']:]
+    count = 0
+    for write in recipe['writes']:
+        if not write.get('fields'):
+            continue
+        if write['length'] != 4 or len(write['fields']) != 1 or write['fields'][0]['offset'] != 0:
+            raise ValueError('unexpected resolution field layout')
+        site = int(write['address'], 16) - int(recipe['base'], 16) - 3
+        if image[site] != 0xe9 or bytes(image[site + 5:site + 7]) != b'\x90\x90':
+            raise ValueError('compiler input lacks a resolution thunk')
+        thunk = site + 5 + struct.unpack_from('<i', image, site + 1)[0]
+        if not any(a <= thunk and thunk + 16 <= a + n and flags & 1 for a, n, flags in boot['segments']):
+            raise ValueError('resolution thunk outside executable memory')
+        code = image[thunk:thunk + 16]
+        if bytes(code[:3]) != b'\x52\x8b\x15' or bytes(code[7:9]) != b'\x89\x50' or bytes(code[10:12]) != b'\x5a\xe9':
+            raise ValueError('unexpected resolution thunk instructions')
+        if original is not None and (original[site:site + 2] != b'\xc7\x40' or code[9] != original[site + 2]):
+            raise ValueError('resolution thunk changes the original store destination')
+        if thunk + 16 + struct.unpack_from('<i', code, 12)[0] != site + 7:
+            raise ValueError('invalid resolution thunk return')
+        slot = thunk + 7 + struct.unpack_from('<i', code, 3)[0]
+        if not any(a <= slot and slot + 4 <= a + n and flags == 4 for a, n, flags in boot['segments']):
+            raise ValueError('resolution data slot is not in a read-only data segment')
+        if bytes(image[slot:slot + 4]) != b'\x00' * 4:
+            raise ValueError('resolution slot must be populated at runtime')
+        count += 1
+    if count != 10:
+        raise ValueError('expected ten resolution fields')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--game', choices=['u1', 'u2', 'u3'], required=True)
-    p.add_argument('--resolution', required=True, choices=['960x540', '1280x720'])
+    p.add_argument('--resolution', required=True, choices=['640x360', '960x540', '1280x720', '1920x1080'])
+    p.add_argument('--dynamic-resolution', action='store_true', help='Package one library for all three below-1080p sizes')
     p.add_argument('--boot', type=Path, required=True, help='Unmodified boot-linked.bin used by the loader')
     p.add_argument('--patch', type=Path, required=True, help='Effective resolution patch used in the dump')
     p.add_argument('--compiler-input', type=Path, required=True, help='Patched boot.bin passed to bb-recomp')
@@ -71,6 +111,29 @@ def main():
         'compiler_options': ['--target', 'aarch64', '--host', 'oryon', '--scalar-tso', '-O3',
                              '--reg-calls', '--dispatch-cache', '--resume-entries'],
     }
+    if a.dynamic_resolution:
+        if a.resolution == '1920x1080':
+            p.error('dynamic resolution requires the below-1080p patch layout')
+        sys_path = Path(__file__).resolve().parents[1] / 'g2'
+        import sys
+        sys.path.insert(0, str(sys_path))
+        from recipe_from_preset import load_image, make_preset
+        recipe = json.loads((sys_path / 'recipes' / (a.game + '.json')).read_text())
+        image = load_image(a.boot)
+        try:
+            verify_dynamic_resolution_input(a.compiler_input, recipe, image)
+        except (ValueError, IndexError, struct.error) as e:
+            p.error(str(e))
+        patches = {}
+        for resolution in ('640x360', '960x540', '1280x720'):
+            data = make_preset(recipe, image, *map(int, resolution.split('x')))
+            if data is None:
+                p.error('resolution recipe does not match prepared executable')
+            patches[resolution] = hashlib.sha256(data).hexdigest()
+        if patches[a.resolution] != manifest['patch_sha256']:
+            p.error('compilation patch does not match resolution recipe')
+        manifest['format'] = 2
+        manifest['resolution_patches'] = patches
     if a.hot_functions is not None:
         manifest['hot_functions_sha256'] = digest(a.hot_functions)
         manifest['compiler_options'].append('profile-guided-shard-cluster')

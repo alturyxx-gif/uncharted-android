@@ -26,6 +26,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_pipeline_bind_state.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -757,11 +758,20 @@ public:
             direct_recordings.fetch_add(1, std::memory_order_relaxed);
             TraceDirectRecording(__builtin_return_address(0));
         }
+        // Raw commands can bind any pipeline. Reset after SyncRecording transfers ownership.
+        recorded_pipeline_binds.Reset();
         return current_cmdbuf;
     }
 
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
     static void TraceDirectRecording(void* caller);
+
+    /// Called by a recorded command, in execution order on the command buffer's owner.
+    void BindGuestPipeline(vk::CommandBuffer cmdbuf, vk::PipelineBindPoint point,
+                           vk::Pipeline pipeline, bool force = false);
+    /// A host pass may have its own static state. Always emit its bind and forget the guest one.
+    void BindHostPipeline(vk::CommandBuffer cmdbuf, vk::PipelineBindPoint point,
+                          vk::Pipeline pipeline);
 
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
@@ -1020,6 +1030,10 @@ private:
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;
+    PipelineBindState recorded_pipeline_binds;
+    BbThreadSlot recording_thread_slot;
+    bool skip_graphics_pipeline_binds = false;
+    bool skip_compute_pipeline_binds = false;
     SubmitFunc on_submit{};
     std::function<bool()> queue_work_pending{}; // g2-arm64
     vk::CommandBuffer current_cmdbuf;

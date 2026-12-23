@@ -16,7 +16,7 @@ ResourcePool::ResourcePool(Semaphore* work_semaphore_, std::size_t grow_step_)
 
 std::size_t ResourcePool::CommitResource() {
     u64 gpu_tick = work_semaphore->KnownGpuTick();
-    const auto search = [this, gpu_tick](std::size_t begin,
+    const auto search = [this, &gpu_tick](std::size_t begin,
                                          std::size_t end) -> std::optional<std::size_t> {
         for (std::size_t iterator = begin; iterator < end; ++iterator) {
             if (gpu_tick >= ticks[iterator]) {
@@ -27,24 +27,24 @@ std::size_t ResourcePool::CommitResource() {
         return std::nullopt;
     };
 
-    // Try to find a free resource from the hinted position to the end.
+    // Exhaust the cached completed range before querying the driver. A stale completion
+    // value can only delay reuse, and never allows an in-flight resource to be recycled.
     auto found = search(hint_iterator, ticks.size());
     if (!found) {
-        // Refresh semaphore to query updated results
+        found = search(0, hint_iterator);
+    }
+    if (!found && !ticks.empty()) {
         work_semaphore->Refresh();
         gpu_tick = work_semaphore->KnownGpuTick();
         found = search(hint_iterator, ticks.size());
+        if (!found) {
+            found = search(0, hint_iterator);
+        }
     }
     if (!found) {
-        // Search from beginning to the hinted position.
-        found = search(0, hint_iterator);
-        if (!found) {
-            // Both searches failed, the pool is full; handle it.
-            const std::size_t free_resource = ManageOverflow();
-
-            ticks[free_resource] = work_semaphore->CurrentTick();
-            found = free_resource;
-        }
+        const std::size_t free_resource = ManageOverflow();
+        ticks[free_resource] = work_semaphore->CurrentTick();
+        found = free_resource;
     }
 
     // Free iterator is hinted to the resource after the one that's been commited.

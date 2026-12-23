@@ -25,6 +25,7 @@
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/landing_guard.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -2408,29 +2409,36 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             // and none of those had other bytes (measured, "Stream copies" diagnostics). The
             // earlier region is reserved at this tick, so the ring keeps it until the GPU is
             // past it; its copy is recorded before this binding.
-            struct Reuse {
-                VAddr address;
-                u32 size;
-                u64 tick;
-                u64 offset;
-            };
-            static thread_local std::array<Reuse, 4096> reuse{};
             const bool reusing = !BbToggle::Disabled(BbToggle::StreamCopyReuse);
             const u64 tick = scheduler.CurrentTick();
-            auto& slot = reuse[((device_addr >> 4) ^ (device_addr >> 17) ^ size) % reuse.size()];
-            if (reusing && slot.tick == tick && slot.address == device_addr && slot.size == size) {
-                if (StreamReuseCheckEnabled()) { // g2-arm64 diagnosis
-                    NoteStreamReuse(static_cast<size_t>(&slot - reuse.data()), device_addr, size,
-                                    true, memory->IsValidGpuMapping(device_addr, size));
+            StreamReuseEntry* slot = nullptr;
+            size_t index = 0;
+            if (reusing) {
+                auto& reuse = [&]() -> std::array<StreamReuseEntry, 4096>& {
+#ifdef __ANDROID__
+                    if (Vulkan::DrawPipe::OnStageB()) {
+                        return draw_stream_reuse;
+                    }
+#endif
+                    static thread_local std::array<StreamReuseEntry, 4096> thread_reuse{};
+                    return thread_reuse;
+                }();
+                index = ((device_addr >> 4) ^ (device_addr >> 17) ^ size) % reuse.size();
+                slot = &reuse[index];
+                if (slot->tick == tick && slot->address == device_addr && slot->size == size) {
+                    if (StreamReuseCheckEnabled()) { // g2-arm64 diagnosis
+                        NoteStreamReuse(index, device_addr, size, true,
+                                        memory->IsValidGpuMapping(device_addr, size));
+                    }
+                    return {&stream_buffer, slot->offset};
                 }
-                return {&stream_buffer, slot.offset};
             }
             if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
-                if (reusing) {
-                    slot = {device_addr, size, tick, *offset};
+                if (slot) {
+                    *slot = {device_addr, size, tick, *offset};
                     if (StreamReuseCheckEnabled()) { // g2-arm64 diagnosis
-                        NoteStreamReuse(static_cast<size_t>(&slot - reuse.data()), device_addr,
-                                        size, false, memory->IsValidGpuMapping(device_addr, size));
+                        NoteStreamReuse(index, device_addr, size, false,
+                                        memory->IsValidGpuMapping(device_addr, size));
                     }
                 }
                 SmallGuestCopy({

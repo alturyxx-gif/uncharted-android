@@ -114,7 +114,7 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
         runtime.FlushBarriers();
     }
     const u32 count = static_cast<u32>(copies.size());
-    scheduler.Record([src = src->Handle(), dst = dst->Handle(), table = stream.Handle(), src_min,
+    scheduler.Record([recorder = &scheduler, src = src->Handle(), dst = dst->Handle(), table = stream.Handle(), src_min,
                       src_size, dst_min, dst_size, table_offset, table_size,
                       count](vk::CommandBuffer cmdbuf) {
         const std::array<vk::DescriptorBufferInfo, 3> infos{{
@@ -129,7 +129,7 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
                          .descriptorType = vk::DescriptorType::eStorageBuffer,
                          .pBufferInfo = &infos[i]};
         }
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *pipe.pipeline);
+        recorder->BindHostPipeline(cmdbuf, vk::PipelineBindPoint::eCompute, *pipe.pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pipe.layout, 0, writes);
         cmdbuf.pushConstants(*pipe.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(count),
                              &count);
@@ -467,8 +467,7 @@ bool PipelineGuestMemoryShaderHLE(const Shader::Info& info,
 // rest of the HLE (the cache invalidation, the GPU copy beside GPU data) runs on the recording
 // thread in order, told to skip the guest copy. Off by default (0131, see
 // Liverpool's OrderedCommandsEnabled): BB_SCALAR_COPY_AHEAD=1 turns it on.
-bool ScalarCopyAheadHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
-                        Rasterizer& rasterizer) {
+bool ScalarCopyAheadEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_SCALAR_COPY_AHEAD");
         return env && env[0] == '1';
@@ -477,7 +476,12 @@ bool ScalarCopyAheadHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& 
         const char* env = std::getenv("BB_SCALAR_COPY_SMALL_SYNC");
         return env && env[0] == '1';
     }();
-    if (!enabled || small_sync || info.buffers.size() != 2 ||
+    return enabled && !small_sync;
+}
+
+bool ScalarCopyAheadHLE(const Shader::Info& info, const AmdGpu::ComputeProgram& cs_program,
+                        Rasterizer& rasterizer) {
+    if (!ScalarCopyAheadEnabled() || info.buffers.size() != 2 ||
         BbToggle::Disabled(BbToggle::MultiCopyShader)) {
         return false;
     }

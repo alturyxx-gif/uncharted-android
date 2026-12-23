@@ -229,7 +229,7 @@ void TileManager::RecordTilingDispatch(vk::Pipeline pipeline, const vk::Descript
     const u32 max_groups = instance.GetMaxComputeWorkGroupCount()[0];
     const vk::Buffer marker = Vulkan::GpuMarkerBuffer();
     const u32 marker_seq = marker ? ++tiling_seq : 0;
-    scheduler.Record([pipeline, layout = *pl_layout, tiled, linear, params, dim_x, max_groups,
+    scheduler.Record([recorder = &scheduler, pipeline, layout = *pl_layout, tiled, linear, params, dim_x, max_groups,
                       marker, marker_seq](vk::CommandBuffer cmdbuf) {
         const auto write_marker = [&] {
             if (!marker) {
@@ -245,7 +245,7 @@ void TileManager::RecordTilingDispatch(vk::Pipeline pipeline, const vk::Descript
                                                        .pMemoryBarriers = &barrier});
             cmdbuf.fillBuffer(marker, 4, sizeof(u32), marker_seq);
         };
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        recorder->BindHostPipeline(cmdbuf, vk::PipelineBindPoint::eCompute, pipeline);
         const std::array<vk::WriteDescriptorSet, 3> set_writes = {{
             {
                 .dstBinding = 0,
